@@ -108,6 +108,27 @@ def noise_sigma(y: np.ndarray, block: int = 16, pct: float = 20) -> float:
     return float(np.sqrt(np.pi / 2) / 6 * np.percentile(m, pct)) + 1e-5
 
 
+def temporal_noise_sigma(frames, ref_i) -> float:
+    """Noise that averaging can remove: align the nearest neighbours (half-res,
+    blurred flow, robust to noise) and measure how much the reference differs
+    from them in flat areas. Codec-copied noise is the same in every frame and
+    is (rightly) not counted. Falls back to the spatial estimate for one frame."""
+    ry = luma(frames[ref_i])
+    nbs = [j for j in (ref_i - 1, ref_i + 1) if 0 <= j < len(frames)]
+    if not nbs:
+        return noise_sigma(ry)
+    b = lambda a: cv2.GaussianBlur(a, (0, 0), 1.0)
+    g = cv2.GaussianBlur(np.hypot(cv2.Sobel(ry, cv2.CV_32F, 1, 0), cv2.Sobel(ry, cv2.CV_32F, 0, 1)), (0, 0), 2)
+    flat = g < np.percentile(g, 50)
+    est = []
+    for j in nbs:
+        y = luma(frames[j])
+        d = ry - warp(y, flow(b(ry), b(y), 1))
+        d = d - cv2.GaussianBlur(d, (0, 0), 3)          # drop slow misalignment / lighting
+        est.append(1.4826 * np.median(np.abs(d[flat])) / np.sqrt(2))
+    return float(np.median(est)) + 1e-5
+
+
 def robustness(ref: np.ndarray, al: np.ndarray, fbe: np.ndarray, sigma: float,
                k: float = 3.0) -> np.ndarray:
     """Per-pixel weight in [0,1] for an aligned neighbour.
@@ -141,7 +162,7 @@ def align_stack(frames, ref_i, sharp_weight=True):
     (for splatting) and the neighbour image itself."""
     ref = frames[ref_i]
     ry = luma(ref)
-    sig = noise_sigma(ry)
+    sig = temporal_noise_sigma(frames, ref_i)
     s_ref = sharpness(cv2.GaussianBlur(ry, (0, 0), 1.0))
     # pre-blur for flow: more when the frame is noisy (noise breaks patch matching)
     clean = sig < CLEAN_SIGMA
@@ -152,7 +173,7 @@ def align_stack(frames, ref_i, sharp_weight=True):
         if i == ref_i:
             h, w = ry.shape
             out.append(dict(i=i, img=f, aligned=f, w=np.ones((h, w), np.float32),
-                            f_nr=np.zeros((h, w, 2), np.float32), w_nb=np.ones((h, w), np.float32),
+                            f_nr=np.zeros((h, w, 2), np.float32), f_rn=np.zeros((h, w, 2), np.float32), w_nb=np.ones((h, w), np.float32),
                             fw=1.0))
             continue
         y = luma(f)
@@ -170,7 +191,7 @@ def align_stack(frames, ref_i, sharp_weight=True):
             fw = float(np.clip(s / (s_ref + 1e-9), 0.25, 1.0)) ** 2
         # temporal distance falloff: far frames are more likely to be wrong
         fw *= 1.0 / (1.0 + 0.05 * abs(i - ref_i))
-        out.append(dict(i=i, img=f, aligned=al, w=w * fw, f_nr=f_nr, w_nb=w_nb * fw, fw=fw))
+        out.append(dict(i=i, img=f, aligned=al, w=w * fw, f_nr=f_nr, f_rn=f_rn, w_nb=w_nb * fw, fw=fw))
     return out, sig
 
 
@@ -223,7 +244,8 @@ def merge_wiener(stack, T=16, c=None, noise=None, sigma=None, mask_pow=0.3):
     # is mean*ln2, and a difference holds the noise of two frames.
     if noise is None:
         p = [np.median(np.abs(a - tR) ** 2, axis=(0, 1)) / np.log(2) / 2 for a, _ in tA]
-        noise = np.median(np.stack(p), axis=0) if p else np.full(tR.shape[2:], 1e-6)
+        noise = np.median(np.stack(p), axis=0) if p else np.zeros(tR.shape[2:])
+    noise = np.maximum(noise, 1e-8 * T * T)
     acc = tR.copy()
     wsum = 1.0
     for a, fw in tA:
@@ -289,6 +311,52 @@ def merge_2x(stack, ref_img, scale=2, sigma_k=0.55) -> np.ndarray:
     return (conf * out + (1 - conf) * up).astype(np.float32)
 
 
+def _down(img, scale):
+    h, w = img.shape[:2]
+    return cv2.resize(img, (w // scale, h // scale), interpolation=cv2.INTER_AREA)
+
+
+def _up(img, size, interp=cv2.INTER_CUBIC):
+    return cv2.resize(img, size, interpolation=interp)
+
+
+def merge_sr(stack, ref_img, scale=2, iters=10, lam=1.0, sigma=None, base=None, robust_k=3.0):
+    """Multi-frame super-resolution by iterative back-projection (Irani & Peleg 1991).
+
+    Start from a denoised (Wiener-merged) reference upscaled with Lanczos. Then
+    repeat: simulate every low-res frame from the high-res estimate (warp with
+    its flow, downsample), take the residual against what that frame really
+    shows, and push the residual back onto the high-res grid. Sub-pixel motion
+    between frames is what lets this recover detail a single frame lacks.
+    Residuals much larger than the noise (bad alignment) are ignored."""
+    h, w = ref_img.shape[:2]
+    H, W = h * scale, w * scale
+    if base is None:
+        base = merge_wiener(stack, sigma=sigma)
+    X = _up(base, (W, H), cv2.INTER_LANCZOS4)
+    sg = max(noise_sigma(luma(ref_img)) if sigma is None else sigma, ROBUST_FLOOR)
+    # high-res flows, both directions, and weights on the high-res grid
+    hr = []
+    for s in stack:
+        F_nr = _up(s["f_nr"], (W, H), cv2.INTER_LINEAR) * scale
+        F_rn = _up(s["f_rn"], (W, H), cv2.INTER_LINEAR) * scale
+        wn = np.clip(s["w_nb"], 0, 1)
+        hr.append((s, F_nr, F_rn, wn))
+    for it in range(iters):
+        num = np.zeros_like(X)
+        den = np.zeros((H, W), np.float32)
+        for s, F_nr, F_rn, wn in hr:
+            sim = _down(warp(X, F_nr), scale)                # what frame k should look like
+            r = s["img"] - sim                                 # low-res residual in frame k's grid
+            rw = wn * np.exp(-np.sum(r * r, axis=2) / (2 * (robust_k * sg) ** 2))
+            R = _up(r * rw[..., None], (W, H))                 # back to high res (frame k coords)
+            Wt = _up(rw, (W, H))
+            num += warp(R, F_rn)                               # into reference coords
+            den += warp(Wt, F_rn)
+        X = X + lam * num / np.maximum(den, 1e-3)[..., None] * np.clip(den, 0, 1)[..., None]
+    return np.clip(X, 0, 1).astype(np.float32)
+
+
 def unsharp(img: np.ndarray, amount: float, radius: float = 1.0) -> np.ndarray:
     if amount <= 0:
         return img
@@ -296,14 +364,24 @@ def unsharp(img: np.ndarray, amount: float, radius: float = 1.0) -> np.ndarray:
     return np.clip(img + amount * (img - blur), 0, 1)
 
 
-def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener"):
+def spatial_denoise(img, h):
+    """Final light NL-means pass (Buades et al. 2005): removes the low-frequency
+    blotches left by codec-copied noise, which no temporal merge can see."""
+    if h <= 0:
+        return img
+    return cv2.fastNlMeansDenoisingColored(to_u8(img), None, h, h, 7, 21).astype(np.float32) / 255.0
+
+
+def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener", denoise=3.0):
     stack, sig = align_stack(frames, ref_i)
     if scale == 1:
         out = merge_wiener(stack, sigma=sig) if method == "wiener" else merge_1x(stack)
+        out = spatial_denoise(out, denoise)
         sharpen = 0.0 if sharpen is None else sharpen
     else:
-        out = merge_2x(stack, frames[ref_i], scale, sigma_k)
-        sharpen = 0.6 if sharpen is None else sharpen
+        base = spatial_denoise(merge_wiener(stack, sigma=sig), denoise)
+        out = merge_sr(stack, frames[ref_i], scale, sigma=sig, base=base) if method == "wiener" else merge_2x(stack, frames[ref_i], scale, sigma_k)
+        sharpen = 0.0 if sharpen is None else sharpen
     return unsharp(out, sharpen, 1.0 * scale), stack
 
 
@@ -316,11 +394,12 @@ def main(argv=None):
     ap.add_argument("-r", "--radius", type=int, default=4)
     ap.add_argument("--scale", type=int, default=1, choices=(1, 2))
     ap.add_argument("--sharpen", type=float, default=None)
+    ap.add_argument("--denoise", type=float, default=3.0, help="final NL-means strength (0 = off)")
     ap.add_argument("-o", "--out", default="sharp.png")
     ap.add_argument("--raw", help="also save the plain paused frame here")
     a = ap.parse_args(argv)
     frames, ri = read_frames(a.video, a.frame, a.radius)
-    out, _ = enhance(frames, ri, a.scale, a.sharpen)
+    out, _ = enhance(frames, ri, a.scale, a.sharpen, denoise=a.denoise)
     cv2.imwrite(a.out, to_u8(out))
     if a.raw:
         cv2.imwrite(a.raw, to_u8(frames[ri]))

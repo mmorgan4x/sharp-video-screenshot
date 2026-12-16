@@ -100,6 +100,8 @@ def main():
     ap.add_argument("--modes", default="1x,2x")
     ap.add_argument("--crops", action="store_true")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--set1x", default="nz", help="cq | nz")
+    ap.add_argument("--set2x", default="la", help="lr | la")
     a = ap.parse_args()
     clips = a.clips.split(",") if a.clips else sorted(f[:-4] for f in os.listdir(os.path.join(DATA, "gt")))
     ts = [int(t) for t in a.frames.split(",")]
@@ -110,7 +112,7 @@ def main():
         for t in ts:
             gt = gt_frame(clip, t)
             if "1x" in modes:
-                frames, ri = sv.read_frames(os.path.join(DATA, "cq", clip + ".mp4"), t, a.radius)
+                frames, ri = sv.read_frames(os.path.join(DATA, a.set1x, clip + ".mp4"), t, a.radius)
                 t0 = time.time(); ours, _ = sv.enhance(frames, ri, 1); dt = time.time() - t0
                 cands = {"raw": frames[ri], "nlm1": nlm_single(frames[ri]),
                          "nlm_multi": nlm_multi(frames, ri), "ours": ours}
@@ -123,7 +125,7 @@ def main():
                     strip = crop_strip(list(cands.values()) + [gt], list(cands) + ["truth"], cx, cy)
                     cv2.imwrite(os.path.join(OUT, f"crop1x_{clip}_{t}{a.tag}.png"), strip)
             if "2x" in modes:
-                frames, ri = sv.read_frames(os.path.join(DATA, "lr", clip + ".mp4"), t, a.radius)
+                frames, ri = sv.read_frames(os.path.join(DATA, a.set2x, clip + ".mp4"), t, a.radius)
                 H, W = gt.shape[:2]
                 t0 = time.time(); ours, _ = sv.enhance(frames, ri, 2); dt = time.time() - t0
                 ours = ours[:H, :W]
@@ -152,7 +154,7 @@ def main():
     for mode in modes:
         meths = [m for (mo, c, m) in agg if mo == mode]
         meths = list(dict.fromkeys(meths))
-        print(f"\n== {mode}  PSNR dB / SSIM (mean of frames {a.frames}, r={a.radius})")
+        print(f"\n== {mode} [{a.set1x if mode == '1x' else a.set2x}]  PSNR dB / SSIM (mean of frames {a.frames}, r={a.radius})")
         print(f"{'clip':28s}" + "".join(f"{m:>18s}" for m in meths))
         tot = defaultdict(list)
         for clip in clips:
