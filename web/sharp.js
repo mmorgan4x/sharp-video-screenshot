@@ -25,25 +25,23 @@ export function blur(src, w, h, sigma) {
   if (sigma <= 0) return src.slice();
   const k = gaussKernel(sigma), r = (k.length - 1) >> 1;
   const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  const refl = (v, n) => { v = v < 0 ? -v : v >= n ? 2 * n - 2 - v : v; return v < 0 ? 0 : v >= n ? n - 1 : v; };
   for (let y = 0; y < h; y++) {
     const o = y * w;
     for (let x = 0; x < w; x++) {
       let s = 0;
-      for (let j = -r; j <= r; j++) {
-        let xx = x + j; xx = xx < 0 ? -xx : xx >= w ? 2 * w - 2 - xx : xx;
-        s += k[j + r] * src[o + xx];
-      }
+      if (x >= r && x < w - r) { const b = o + x - r; for (let j = 0; j < k.length; j++) s += k[j] * src[b + j]; }
+      else for (let j = -r; j <= r; j++) s += k[j + r] * src[o + refl(x + j, w)];
       tmp[o + x] = s;
     }
   }
   for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      let s = 0;
-      for (let j = -r; j <= r; j++) {
-        let yy = y + j; yy = yy < 0 ? -yy : yy >= h ? 2 * h - 2 - yy : yy;
-        s += k[j + r] * tmp[yy * w + x];
-      }
-      out[y * w + x] = s;
+    const o = y * w;
+    if (y >= r && y < h - r) {
+      for (let x = 0; x < w; x++) out[o + x] = 0;
+      for (let j = 0; j < k.length; j++) { const kj = k[j], b = (y - r + j) * w; for (let x = 0; x < w; x++) out[o + x] += kj * tmp[b + x]; }
+    } else {
+      for (let x = 0; x < w; x++) { let s = 0; for (let j = -r; j <= r; j++) s += k[j + r] * tmp[refl(y + j, h) * w + x]; out[o + x] = s; }
     }
   }
   return out;
@@ -168,9 +166,10 @@ export function lkFlow(I0, I1, w, h, { minSize = 24, iters = 5, win = 4, reg = 1
 }
 
 // flow at half resolution (robust to noise and codec blocks), upsampled to full
+export const FLOW_OPTS = {};
 export function flowHalf(I0, I1, w, h, pre = 1.0) {
   const a = down2(blur(I0, w, h, pre), w, h), b = down2(blur(I1, w, h, pre), w, h), W = w >> 1, H = h >> 1;
-  const [fx, fy] = lkFlow(a, b, W, H);
+  const [fx, fy] = lkFlow(a, b, W, H, FLOW_OPTS);
   const ox = new Float32Array(w * h), oy = new Float32Array(w * h);
   for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) {
     const sx = Math.min(W - 1, (x + 0.5) / 2 - 0.5), sy = Math.min(H - 1, (y + 0.5) / 2 - 0.5);
@@ -181,9 +180,23 @@ export function flowHalf(I0, I1, w, h, pre = 1.0) {
 
 // ------------------------------------------------------------ noise + robustness
 
+// median by quickselect (O(n)); copies into a Float64Array
 function median(arr) {
-  const a = Float32Array.from(arr).sort();
-  return a.length ? a[a.length >> 1] : 0;
+  const n = arr.length;
+  if (!n) return 0;
+  const a = Float64Array.from(arr), k = n >> 1;
+  let lo = 0, hi = n - 1;
+  while (lo < hi) {
+    const piv = a[(lo + hi) >> 1];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (a[i] < piv) i++;
+      while (a[j] > piv) j--;
+      if (i <= j) { const t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+    }
+    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+  }
+  return a[k];
 }
 
 // noise averaging can remove: reference vs aligned nearest neighbours, flat areas
@@ -207,25 +220,35 @@ export function temporalNoise(Y0, Ys, w, h) {
   return est.length ? median(est) + 1e-5 : 0.004;
 }
 
-const ROBUST_FLOOR = 0.008;
+const ROBUST_FLOOR = 0.008, CLEAN_SIGMA = 0;   // full-res flow when sigma below this: off (+0.03 dB for 40% more time)
 
 function robustness(ref, al, w, h, sigma, fw, k = 3) {
-  const s = k * Math.max(sigma, ROBUST_FLOOR), d2 = new Float32Array(w * h);
+  // compared at half resolution: the test is on low-passed colour anyway (4x cheaper)
+  const s = k * Math.max(sigma, ROBUST_FLOOR), W = w >> 1, H = h >> 1, d2h = new Float32Array(W * H);
   for (let ch = 0; ch < 3; ch++) {
-    const a = blur(ref.c[ch], w, h, 1.5), b = blur(al.c[ch], w, h, 1.5);
-    for (let i = 0; i < d2.length; i++) { const d = a[i] - b[i]; d2[i] += d * d; }
+    const a = blur(down2(ref.c[ch], w, h), W, H, 0.75), b = blur(down2(al.c[ch], w, h), W, H, 0.75);
+    for (let i = 0; i < d2h.length; i++) { const d = a[i] - b[i]; d2h[i] += d * d; }
   }
   const wt = new Float32Array(w * h);
-  for (let i = 0; i < wt.length; i++) wt[i] = Math.exp(-d2[i] / (2 * s * s));
-  // 3x3 erosion (min filter)
-  const out = new Float32Array(w * h);
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-    let m = 1;
-    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
-      const yy = Math.min(h - 1, Math.max(0, y + j)), xx = Math.min(w - 1, Math.max(0, x + i));
-      m = Math.min(m, wt[yy * w + xx]);
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) {
+    const d2 = bil(d2h, W, H, Math.min(W - 1, (x + 0.5) / 2 - 0.5), Math.min(H - 1, (y + 0.5) / 2 - 0.5));
+    wt[i] = Math.exp(-d2 / (2 * s * s));
+  }
+  // 3x3 erosion (min filter), separable
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const o = y * w;
+    for (let x = 0; x < w; x++) {
+      const a = wt[o + Math.max(0, x - 1)], b = wt[o + x], c = wt[o + Math.min(w - 1, x + 1)];
+      tmp[o + x] = a < b ? (a < c ? a : c) : (b < c ? b : c);
     }
-    out[y * w + x] = m;
+  }
+  for (let y = 0; y < h; y++) {
+    const u = Math.max(0, y - 1) * w, m = y * w, d = Math.min(h - 1, y + 1) * w;
+    for (let x = 0; x < w; x++) {
+      const a = tmp[u + x], b = tmp[m + x], c = tmp[d + x];
+      out[m + x] = a < b ? (a < c ? a : c) : (b < c ? b : c);
+    }
   }
   return out;
 }
@@ -243,8 +266,11 @@ function sharpness(Y, w, h) {
 // align one neighbour to the reference; returns {aligned, w (pixel weight), fw}
 export function alignOne(ref, Yref, nb, sigma, dist, sRef) {
   const { w, h } = ref, Y = luma(nb);
-  const pre = Math.min(2.0, Math.max(0.7, 0.7 + (sigma - 0.004) / 0.01));
-  const [fx, fy] = flowHalf(Yref, Y, w, h, pre);
+  // like sharpvid.py: clean-ish frames get full-res flow without pre-blur
+  // (sub-pixel accuracy on texture); noisy ones half-res + blur (robustness)
+  const clean = sigma < CLEAN_SIGMA;
+  const pre = FLOW_OPTS.pre ?? Math.min(2.0, Math.max(0.7, 0.7 + (sigma - 0.004) / 0.01));
+  const [fx, fy] = clean ? lkFlow(Yref, Y, w, h, FLOW_OPTS) : flowHalf(Yref, Y, w, h, pre);
   const aligned = { w, h, c: nb.c.map((p) => warp(p, w, h, fx, fy, true)) };
   let fw = Math.min(1, Math.max(0.25, sharpness(Y, w, h) / (sRef + 1e-9))) ** 2;
   fw *= 1 / (1 + 0.05 * Math.abs(dist));
@@ -312,15 +338,18 @@ export function wienerChannel(refP, als, w, h, c) {
   // pass 1: noise power per frequency = median over (sub-sampled) tiles of |R - A|^2 / ln2 / 2, median over frames
   const noise = new Float64Array(T * T);
   if (A.length) {
-    const perFrame = A.map(() => Array.from({ length: T * T }, () => []));
-    for (let ty = 0; ty < ny; ty += 2) for (let tx = 0; tx < nx; tx += 2) {
+    const nt = Math.ceil(ny / 2) * Math.ceil(nx / 2);
+    const perFrame = A.map(() => new Float32Array(T * T * nt));   // [freq][tile]
+    let t = 0;
+    for (let ty = 0; ty < ny; ty += 2) for (let tx = 0; tx < nx; tx += 2, t++) {
       loadTile(R, W2, tx * S, ty * S, rr, ri); fft2(rr, ri);
       A.forEach((a, k) => {
         loadTile(a.p, W2, tx * S, ty * S, ar, ai); fft2(ar, ai);
-        for (let f = 0; f < T * T; f++) { const dr = rr[f] - ar[f], di = ri[f] - ai[f]; perFrame[k][f].push(dr * dr + di * di); }
+        const pf = perFrame[k];
+        for (let f = 0; f < T * T; f++) { const dr = rr[f] - ar[f], di = ri[f] - ai[f]; pf[f * nt + t] = dr * dr + di * di; }
       });
     }
-    for (let f = 0; f < T * T; f++) noise[f] = Math.max(1e-8 * T * T, median(perFrame.map((pf) => median(pf[f]) / Math.LN2 / 2)));
+    for (let f = 0; f < T * T; f++) noise[f] = Math.max(1e-8 * T * T, median(perFrame.map((pf) => median(pf.subarray(f * nt, f * nt + t)) / Math.LN2 / 2)));
   }
   // pass 2: merge every tile, raised-cosine overlap-add
   const win = new Float64Array(T);
@@ -329,13 +358,29 @@ export function wienerChannel(refP, als, w, h, c) {
   for (let ty = 0; ty < ny; ty++) for (let tx = 0; tx < nx; tx++) {
     loadTile(R, W2, tx * S, ty * S, rr, ri); fft2(rr, ri);
     accR.set(rr); accI.set(ri); let ws = 1;
-    for (const a of A) {
-      loadTile(a.p, W2, tx * S, ty * S, ar, ai); fft2(ar, ai);
-      for (let f = 0; f < T * T; f++) {
-        const dr = rr[f] - ar[f], di = ri[f] - ai[f], d2 = dr * dr + di * di, Af = d2 / (d2 + c * noise[f]);
-        accR[f] += a.fw * (ar[f] + Af * dr); accI[f] += a.fw * (ai[f] + Af * di);
+    // two real tiles per complex FFT: z = a + i b  ->  A = (Z + conj Z~)/2, B = (Z - conj Z~)/2i
+    for (let k = 0; k < A.length; k += 2) {
+      const a1 = A[k], a2 = A[k + 1];
+      for (let y = 0; y < T; y++) {
+        const o = (ty * S + y) * W2 + tx * S;
+        for (let x = 0; x < T; x++) { ar[y * T + x] = a1.p[o + x]; ai[y * T + x] = a2 ? a2.p[o + x] : 0; }
       }
-      ws += a.fw;
+      fft2(ar, ai);
+      for (let u = 0; u < T; u++) for (let v = 0; v < T; v++) {
+        const f = u * T + v, g = ((T - u) % T) * T + ((T - v) % T);
+        const zr = ar[f], zi = ai[f], cr = ar[g], ci = -ai[g];
+        // first tile
+        let xr = 0.5 * (zr + cr), xi = 0.5 * (zi + ci);
+        let dr = rr[f] - xr, di = ri[f] - xi, d2 = dr * dr + di * di, Af = d2 / (d2 + c * noise[f]);
+        accR[f] += a1.fw * (xr + Af * dr); accI[f] += a1.fw * (xi + Af * di);
+        if (a2) {
+          // (Z - conj Z~) / 2i
+          xr = 0.5 * (zi - ci); xi = -0.5 * (zr - cr);
+          dr = rr[f] - xr; di = ri[f] - xi; d2 = dr * dr + di * di; Af = d2 / (d2 + c * noise[f]);
+          accR[f] += a2.fw * (xr + Af * dr); accI[f] += a2.fw * (xi + Af * di);
+        }
+      }
+      ws += a1.fw + (a2 ? a2.fw : 0);
     }
     for (let f = 0; f < T * T; f++) { accR[f] /= ws; accI[f] /= ws; }
     fft2(accR, accI, true);
@@ -408,14 +453,18 @@ export function bilateral(img, y0 = 0, y1 = img.h, sc = 20 / 255, ss = 3, r = 4)
   const out = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
   const sw = [];
   for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) if (i * i + j * j <= r * r) sw.push([i, j, Math.exp(-(i * i + j * j) / (2 * ss * ss))]);
-  const k2 = -1 / (2 * sc * sc);
+  // exp(-d2 / 2sc^2) via a lookup table over d2 in [0, 9 sc^2 * 4)
+  const LUTN = 4096, d2max = 36 * sc * sc, lut = new Float32Array(LUTN + 1), lk = LUTN / d2max;
+  for (let i = 0; i <= LUTN; i++) lut[i] = Math.exp(-(i / lk) / (2 * sc * sc));
   for (let y = y0; y < y1; y++) for (let x = 0; x < w; x++) {
     const p = y * w + x, r0 = R[p], g0 = G[p], b0 = B[p];
     let sr = 0, sg = 0, sb = 0, sn = 0;
     for (const [i, j, ws] of sw) {
       const yy = Math.min(h - 1, Math.max(0, y + j)), xx = Math.min(w - 1, Math.max(0, x + i)), q = yy * w + xx;
       const dr = R[q] - r0, dg = G[q] - g0, db = B[q] - b0;
-      const wt = ws * Math.exp((dr * dr + dg * dg + db * db) * k2);
+      const d2 = dr * dr + dg * dg + db * db;
+      if (d2 >= d2max) continue;
+      const wt = ws * lut[(d2 * lk) | 0];
       sr += wt * R[q]; sg += wt * G[q]; sb += wt * B[q]; sn += wt;
     }
     const o = (y - y0) * w + x;
