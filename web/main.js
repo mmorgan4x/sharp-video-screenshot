@@ -11,11 +11,14 @@ function load(f) {
   if (!f) return;
   video.src = URL.createObjectURL(f);
   document.body.classList.add("loaded");
+  setTimeout(() => video.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
   out.hidden = true;
   fpsSamples = [];
   status(`${f.name}: play or scrub to the moment you want, pause, then press Capture.`);
 }
 file.onchange = () => load(file.files[0]);
+drop.onclick = () => file.click();
+drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); file.click(); } };
 drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
 drop.ondragleave = () => drop.classList.remove("over");
 drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); load(e.dataTransfer.files[0]); };
@@ -110,11 +113,21 @@ function pool() {
   }
   return workers;
 }
-let jobId = 0;
+let jobId = 0, noWorkers = new URLSearchParams(location.search).has("noworkers"), lib = null;
+// main-thread fallback, for hosts that block workers
+async function runHere(m) {
+  lib = lib || await import("./sharp.js");
+  if (m.job === "noise") return { sigma: lib.temporalNoise(lib.luma(m.ref), m.nbs.map(lib.luma), m.ref.w, m.ref.h), sRef: lib.sharpnessOf(m.ref) };
+  if (m.job === "align") { const r = lib.alignOne(m.ref, lib.luma(m.ref), m.nb, m.sigma, m.dist, m.sRef); return { aligned: r.aligned, w: r.w, fw: r.fw }; }
+  if (m.job === "merge") return { p: lib.mergeChannel(m.refP, m.items, m.w, m.h, m.sigma) };
+}
 function run(msg, transfer = []) {
+  if (noWorkers) return new Promise((r) => setTimeout(r, 0)).then(() => runHere(msg));
   return new Promise((res, rej) => {
-    const ws = pool();
+    let ws;
+    try { ws = pool(); } catch (e) { noWorkers = true; return runHere(msg).then(res, rej); }
     const tryStart = () => {
+      if (noWorkers) return runHere(msg).then(res, rej);
       const wk = ws.find((w) => !w.busy);
       if (!wk) return setTimeout(tryStart, 20);
       const id = ++jobId;
@@ -123,7 +136,14 @@ function run(msg, transfer = []) {
         wk.busy = null;
         e.data.error ? rej(new Error(e.data.error)) : res(e.data);
       };
-      wk.postMessage({ ...msg, id }, transfer);
+      wk.onerror = (e) => {   // worker could not start here: fall back to this thread
+        e.preventDefault?.();
+        console.warn("worker failed, running on main thread", e.message);
+        noWorkers = true; wk.busy = null;
+        runHere(msg).then(res, rej);
+      };
+      // transfer only when workers work: a failed worker must not swallow the buffers
+      wk.postMessage({ ...msg, id }, []);
     };
     tryStart();
   });
@@ -190,8 +210,8 @@ function show(raw, res, w, h) {
   cmp.width = w; cmp.height = h;
   out.hidden = false;
   draw();
-  after.toBlob((b) => { dl.href = URL.createObjectURL(b); dl.download = "sharp-frame.png"; });
-  before.toBlob((b) => { dlRaw.href = URL.createObjectURL(b); dlRaw.download = "paused-frame.png"; });
+  after.toBlob((b) => { const u = URL.createObjectURL(b); dl.href = u; dl.download = "sharp-frame.png"; $("#img-after").src = u; });
+  before.toBlob((b) => { const u = URL.createObjectURL(b); dlRaw.href = u; dlRaw.download = "paused-frame.png"; $("#img-before").src = u; });
   out.scrollIntoView({ behavior: "smooth" });
 }
 function draw() {

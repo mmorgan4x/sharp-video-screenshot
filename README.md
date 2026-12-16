@@ -55,6 +55,13 @@ Footage: "Kaaba at Night (video) - Sep 28, 2016" by Hamza Khan, CC BY 3.0; "Nigh
 - Caveat: modern phone ISPs already denoise video temporally in good light, so the biggest gains come in low light. Next step is to test real phone clips (night, indoor).
 - Denoising also smooths fine texture a little (skin, grass); see the talking-head crop. Expose a strength slider.
 
+## Browser demo (`web/`)
+Drag-and-drop page: pause a video, press Capture, compare with a slider, save the PNG. Everything runs locally in the browser; nothing is uploaded. `web/sharp.js` is a plain-JS port: pyramidal dense Lucas–Kanade flow at half resolution, colour robustness, and the Wiener merge on 16×16 FFT tiles (no NLM finish). It runs in a worker pool, with a main-thread fallback.
+- Scores: Node `tools/node_eval.mjs` gives +1.0 dB on noisy clips. In headless Chrome, a 720p capture takes about 8 s (stockholm +0.9 dB; noisy talking head +6.3 dB, 26.3 → 32.6).
+- Run locally: `python -m http.server` in the repo root, then open http://127.0.0.1:8000/web/ (module workers need http, not file://).
+- Private claude.ai copy: https://claude.ai/artifact/3LPeBAuEWJduzvBkou6o9F
+- Test: `node tools/browser_test.mjs data/nz/720p5994_stockholm_ter.mp4 0.41 59.94 out/browser` (headless Chrome over CDP; the `?test=` hook captures and returns PNGs).
+
 ## Setup
 ```
 python -m venv .venv

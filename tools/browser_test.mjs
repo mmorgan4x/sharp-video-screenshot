@@ -25,7 +25,7 @@ try {
   });
   const send = (method, params = {}) => new Promise((r) => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
   await send("Runtime.enable");
-  const url = `http://127.0.0.1:${PORT}/web/index.html?test=/${vid}&t=${t}&fps=${fps}`;
+  const url = `http://127.0.0.1:${PORT}/web/index.html?test=/${vid}&t=${t}&fps=${fps}${process.env.EXTRA || ""}`;
   const t0 = Date.now();
   await send("Page.navigate", { url });
   let res = null;
