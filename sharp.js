@@ -1,7 +1,7 @@
 // sharp.js: multi-frame "sharp screenshot" core in plain JS (no deps).
-// Same pipeline as sharpvid.py, minus the NL-means finish:
+// Same pipeline as sharpvid.py:
 //   align (pyramidal dense Lucas-Kanade, half res) -> colour robustness ->
-//   HDR+-style Wiener merge on 16x16 FFT tiles.
+//   HDR+-style Wiener merge on 16x16 FFT tiles -> light bilateral finish.
 // Images are planar Float32Array channels in [0,1]: {w, h, c: [R, G, B]}.
 // Runs in a browser worker and in Node (tools/node_eval.mjs).
 
@@ -372,8 +372,10 @@ export function enhance(frames, ri, { maskPow = 0.3, onProgress = () => {} } = {
     });
     out.c.push(wienerChannel(ref.c[ch], list, w, h, c));
   }
+  onProgress(0.95, "finish");
+  const fin = bilateral(out);
   onProgress(1, "done");
-  return { img: out, sigma };
+  return { img: { w, h, c: fin }, sigma };
 }
 
 export function mergeParts(ref, als, sigma, maskPow = 0.3) { // used by the parallel worker path
@@ -396,4 +398,28 @@ export function mergeChannel(refP, items, w, h, sigma, maskPow = 0.3) {
     for (let i = 0; i < p.length; i++) { const m = Math.min(1, Math.max(0, a.w[i])) ** maskPow; p[i] = m * a.p[i] + (1 - m) * refP[i]; }
     return { p, fw: a.fw };
   }), w, h, c);
+}
+
+// Final light bilateral pass (same as sharpvid.py: 9 px window, sigma_s 3,
+// colour sigma 20/255): removes blotches left by codec-copied noise.
+// Process a band of rows [y0, y1) so it can be split across workers.
+export function bilateral(img, y0 = 0, y1 = img.h, sc = 20 / 255, ss = 3, r = 4) {
+  const { w, h, c } = img, [R, G, B] = c, n = (y1 - y0) * w;
+  const out = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
+  const sw = [];
+  for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) if (i * i + j * j <= r * r) sw.push([i, j, Math.exp(-(i * i + j * j) / (2 * ss * ss))]);
+  const k2 = -1 / (2 * sc * sc);
+  for (let y = y0; y < y1; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x, r0 = R[p], g0 = G[p], b0 = B[p];
+    let sr = 0, sg = 0, sb = 0, sn = 0;
+    for (const [i, j, ws] of sw) {
+      const yy = Math.min(h - 1, Math.max(0, y + j)), xx = Math.min(w - 1, Math.max(0, x + i)), q = yy * w + xx;
+      const dr = R[q] - r0, dg = G[q] - g0, db = B[q] - b0;
+      const wt = ws * Math.exp((dr * dr + dg * dg + db * db) * k2);
+      sr += wt * R[q]; sg += wt * G[q]; sb += wt * B[q]; sn += wt;
+    }
+    const o = (y - y0) * w + x;
+    out[0][o] = sr / sn; out[1][o] = sg / sn; out[2][o] = sb / sn;
+  }
+  return out;
 }
