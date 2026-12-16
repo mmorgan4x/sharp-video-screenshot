@@ -78,8 +78,8 @@ def crop_strip(imgs, labels, cx, cy, size=160, zoom=2):
         x0 = int(np.clip(cx * w - s // 2, 0, w - s)); y0 = int(np.clip(cy * h - s // 2, 0, h - s))
         c = sv.to_u8(im[y0:y0 + s, x0:x0 + s])
         c = cv2.resize(c, (size * zoom, size * zoom), interpolation=cv2.INTER_NEAREST)
-        cv2.putText(c, lab, (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
-        cv2.putText(c, lab, (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+        cv2.putText(c, lab, (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(c, lab, (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
         tiles.append(c)
     return np.hstack(tiles)
 
