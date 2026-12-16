@@ -58,34 +58,35 @@ def to_u8(img: np.ndarray) -> np.ndarray:
 
 # ---------------------------------------------------------------- alignment
 
-_DIS = None
+_DIS = {}
+ROBUST_FLOOR = 0.008  # min noise level for the colour-mismatch test (codec artefacts)
+CLEAN_SIGMA = 0.012   # below this noise level use full-res flow, no pre-blur
+INTERP = cv2.INTER_LANCZOS4   # sharpest resampling for warping images
 
 
-def dis():
-    global _DIS
-    if _DIS is None:
+def dis(finest=1):
+    if finest not in _DIS:
         d = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-        d.setFinestScale(0)          # full resolution flow
-        d.setPatchSize(8)
-        d.setPatchStride(3)
-        d.setGradientDescentIterations(25)
+        # half-resolution flow: far more robust to noise and compression blocks
+        # than full-res patches, and still sub-pixel after variational refinement
+        d.setFinestScale(finest)
         d.setVariationalRefinementIterations(5)
         d.setVariationalRefinementAlpha(20.0)
         d.setUseSpatialPropagation(True)
-        _DIS = d
-    return _DIS
+        _DIS[finest] = d
+    return _DIS[finest]
 
 
-def flow(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def flow(a: np.ndarray, b: np.ndarray, finest: int = 1) -> np.ndarray:
     """Dense flow f with a(x) ~ b(x + f(x)); inputs are float luma [0,1]."""
-    return dis().calc(to_u8(a), to_u8(b), None)
+    return dis(finest).calc(to_u8(a), to_u8(b), None)
 
 
 def warp(img: np.ndarray, f: np.ndarray) -> np.ndarray:
     """Sample img at x + f(x)."""
     h, w = f.shape[:2]
     gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    return cv2.remap(img, gx + f[..., 0], gy + f[..., 1], cv2.INTER_CUBIC,
+    return cv2.remap(img, gx + f[..., 0], gy + f[..., 1], INTERP,
                      borderMode=cv2.BORDER_REFLECT)
 
 
@@ -97,10 +98,14 @@ def fb_error(f_ab: np.ndarray, f_ba: np.ndarray) -> np.ndarray:
 
 # ---------------------------------------------------------------- robustness
 
-def noise_sigma(y: np.ndarray) -> float:
-    """Rough noise/artefact level of a luma image (MAD of Laplacian-ish residual)."""
-    hp = y - cv2.GaussianBlur(y, (0, 0), 1.0)
-    return float(np.median(np.abs(hp)) / 0.6745) + 1e-4
+def noise_sigma(y: np.ndarray, block: int = 16, pct: float = 20) -> float:
+    """Noise std of a luma image: Immerkaer's (1996) Laplacian-difference estimator,
+    averaged per block, taking a low percentile so texture is not counted as noise."""
+    k = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
+    r = np.abs(cv2.filter2D(y, -1, k))[1:-1, 1:-1]
+    h, w = (r.shape[0] // block) * block, (r.shape[1] // block) * block
+    m = r[:h, :w].reshape(h // block, block, w // block, block).mean(axis=(1, 3))
+    return float(np.sqrt(np.pi / 2) / 6 * np.percentile(m, pct)) + 1e-5
 
 
 def robustness(ref: np.ndarray, al: np.ndarray, fbe: np.ndarray, sigma: float,
@@ -111,9 +116,13 @@ def robustness(ref: np.ndarray, al: np.ndarray, fbe: np.ndarray, sigma: float,
     kills pixels with large forward-backward flow error (occlusions)."""
     d = cv2.GaussianBlur(ref, (0, 0), 1.5) - cv2.GaussianBlur(al, (0, 0), 1.5)
     d2 = np.sum(d * d, axis=2)
-    s = k * max(sigma, 0.004)
+    s = k * max(sigma, ROBUST_FLOOR)
     w = np.exp(-d2 / (2 * s * s))
-    w *= np.exp(-(fbe / 0.75) ** 2)
+    # forward-backward flow error is NOT used: in flat noisy areas the flow is
+    # wrong by many pixels but harmless (the colours still match), and rejecting
+    # those pixels throws away most of the denoising. Colour mismatch is the test.
+    if fbe is not None:
+        w *= np.exp(-(fbe / 4.0) ** 2)
     # erode bad areas a little so the edges of occlusions are also rejected
     w = cv2.erode(w, np.ones((3, 3), np.uint8))
     return w.astype(np.float32)
@@ -134,6 +143,10 @@ def align_stack(frames, ref_i, sharp_weight=True):
     ry = luma(ref)
     sig = noise_sigma(ry)
     s_ref = sharpness(cv2.GaussianBlur(ry, (0, 0), 1.0))
+    # pre-blur for flow: more when the frame is noisy (noise breaks patch matching)
+    clean = sig < CLEAN_SIGMA
+    pre = 0.0 if clean else float(np.clip(0.7 + (sig - 0.004) / 0.01, 0.7, 2.0))
+    finest = 0 if clean else 1
     out = []
     for i, f in enumerate(frames):
         if i == ref_i:
@@ -143,12 +156,13 @@ def align_stack(frames, ref_i, sharp_weight=True):
                             fw=1.0))
             continue
         y = luma(f)
-        f_rn = flow(ry, y)      # ref(x) ~ nb(x + f_rn)
-        f_nr = flow(y, ry)      # nb(x)  ~ ref(x + f_nr)
+        fy, fry = (cv2.GaussianBlur(y, (0, 0), pre), cv2.GaussianBlur(ry, (0, 0), pre)) if pre > 0 else (y, ry)
+        f_rn = flow(fry, fy, finest)    # ref(x) ~ nb(x + f_rn)
+        f_nr = flow(fy, fry, finest)    # nb(x)  ~ ref(x + f_nr)
         al = warp(f, f_rn)
-        w = robustness(ref, al, fb_error(f_rn, f_nr), sig)
+        w = robustness(ref, al, None, sig)
         # weight for samples in the neighbour's own grid (used by the 2x splat)
-        w_nb = warp(w[..., None], f_nr)[..., 0] if w.ndim == 2 else w
+        w_nb = warp(w, f_nr)
         w_nb = np.clip(w_nb, 0, 1)
         fw = 1.0
         if sharp_weight:
@@ -167,6 +181,72 @@ def merge_1x(stack) -> np.ndarray:
         num += s["aligned"] * s["w"][..., None]
         den += s["w"]
     return num / den[..., None]
+
+
+def _tiles(img, T, S):
+    """(ny, nx, T, T, C) view of overlapping tiles; img is padded so tiles cover it."""
+    h, w, c = img.shape
+    ny, nx = (h - T) // S + 1, (w - T) // S + 1
+    st = img.strides
+    return np.lib.stride_tricks.as_strided(img, (ny, nx, T, T, c), (S * st[0], S * st[1], st[0], st[1], st[2]))
+
+
+def merge_wiener(stack, T=16, c=None, noise=None, sigma=None, mask_pow=0.3):
+    """HDR+-style temporal merge (Hasinoff et al. 2016) on aligned frames.
+
+    Per tile and per frequency: where an aligned frame differs from the
+    reference by much more than the noise, keep the reference (motion, flow
+    error, warp blur); where the difference is noise-sized, average it in.
+    Clean input -> output ~ reference; noisy input -> close to a plain mean."""
+    ref = next(s["aligned"] for s in stack if s["fw"] == 1.0 and s["w"].min() == 1.0)
+    if c is None:
+        # noisy frames: average aggressively; clean frames: differences are mostly
+        # small misalignments, so keep the reference
+        sg = noise_sigma(luma(ref)) if sigma is None else sigma
+        c = float(np.clip(4.0 * sg / 0.004, 2.0, 32.0))
+    h, w, C = ref.shape
+    S = T // 2
+    pad = ((S, S + (-h) % S), (S, S + (-w) % S), (0, 0))
+    R = np.pad(ref, pad, mode="reflect")
+    tR = np.fft.rfft2(_tiles(R, T, S), axes=(2, 3))
+    # pixel-domain robustness: where alignment failed, replace with the reference first
+    al = []
+    for s in stack:
+        if s["aligned"] is ref:
+            continue
+        m = np.clip(s["w"] / max(s["fw"], 1e-6), 0, 1)[..., None] ** mask_pow
+        al.append((np.pad(m * s["aligned"] + (1 - m) * ref, pad, mode="reflect"), s["fw"]))
+    tA = [(np.fft.rfft2(_tiles(a, T, S), axes=(2, 3)), fw) for a, fw in al]
+    # noise power spectrum per frequency bin and channel. Compressed noise is
+    # coloured (codecs kill high frequencies), so one number per channel is wrong.
+    # Robust: median over tiles of |ref - aligned|^2; the median of an exponential
+    # is mean*ln2, and a difference holds the noise of two frames.
+    if noise is None:
+        p = [np.median(np.abs(a - tR) ** 2, axis=(0, 1)) / np.log(2) / 2 for a, _ in tA]
+        noise = np.median(np.stack(p), axis=0) if p else np.full(tR.shape[2:], 1e-6)
+    acc = tR.copy()
+    wsum = 1.0
+    for a, fw in tA:
+        d = tR - a
+        d2 = np.abs(d) ** 2
+        A = d2 / (d2 + c * noise)
+        acc += fw * (a + A * d)
+        wsum += fw
+    out_t = np.fft.irfft2(acc / wsum, s=(T, T), axes=(2, 3))
+    # overlap-add with a raised-cosine window (sums to 1 at 50% overlap)
+    win1 = 0.5 - 0.5 * np.cos(2 * np.pi * (np.arange(T) + 0.5) / T)
+    win = (win1[:, None] * win1[None, :])[None, None, :, :, None]
+    out_t = out_t * win
+    O = np.zeros_like(R)
+    ny, nx = out_t.shape[:2]
+    for ty in range(2):
+        for tx in range(2):
+            blk = out_t[ty::2, tx::2]   # non-overlapping within the subset
+            by, bx = blk.shape[:2]
+            v = blk.transpose(0, 2, 1, 3, 4).reshape(by * T, bx * T, C)
+            y0, x0 = ty * S, tx * S
+            O[y0:y0 + v.shape[0], x0:x0 + v.shape[1]] += v
+    return O[S:S + h, S:S + w].astype(np.float32)
 
 
 def merge_2x(stack, ref_img, scale=2, sigma_k=0.55) -> np.ndarray:
@@ -216,11 +296,11 @@ def unsharp(img: np.ndarray, amount: float, radius: float = 1.0) -> np.ndarray:
     return np.clip(img + amount * (img - blur), 0, 1)
 
 
-def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55):
+def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener"):
     stack, sig = align_stack(frames, ref_i)
     if scale == 1:
-        out = merge_1x(stack)
-        sharpen = 0.3 if sharpen is None else sharpen
+        out = merge_wiener(stack, sigma=sig) if method == "wiener" else merge_1x(stack)
+        sharpen = 0.0 if sharpen is None else sharpen
     else:
         out = merge_2x(stack, frames[ref_i], scale, sigma_k)
         sharpen = 0.6 if sharpen is None else sharpen
