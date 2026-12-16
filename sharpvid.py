@@ -1,0 +1,251 @@
+"""Sharp video screenshot: multi-frame align + merge, no AI.
+
+Usage:
+  python sharpvid.py VIDEO FRAME_INDEX [-r RADIUS] [--scale 1|2] [-o out.png]
+
+Pipeline
+  1. decode frames [t-r, t+r]
+  2. align each neighbour to the reference frame t with dense optical flow (DIS)
+  3. robustness weight per pixel: low where the aligned neighbour disagrees with
+     the reference (occlusion, failed flow, scene cut) -> no ghosting
+  4. merge
+       scale 1: weighted robust average on the reference grid (temporal denoise /
+                deblock)
+       scale 2: splat every aligned sample onto a 2x grid with a Gaussian kernel
+                (simplified kernel-regression super-resolution, Wronski et al. 2019)
+  5. light unsharp mask
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+
+import cv2
+import numpy as np
+
+
+# ---------------------------------------------------------------- decoding
+
+def read_frames(path: str, center: int, radius: int) -> tuple[list[np.ndarray], int]:
+    """Return frames [center-radius, center+radius] (clipped to the video) as
+    float32 BGR in [0,1], plus the index of the reference inside the list."""
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise SystemExit(f"cannot open {path}")
+    lo, hi = max(0, center - radius), center + radius
+    frames, i = [], 0
+    # Sequential decode: seeking in long-GOP H.264 is not frame-exact everywhere.
+    while i <= hi:
+        ok, f = cap.read()
+        if not ok:
+            break
+        if i >= lo:
+            frames.append(f.astype(np.float32) / 255.0)
+        i += 1
+    cap.release()
+    if center - lo >= len(frames):
+        raise SystemExit(f"frame {center} out of range")
+    return frames, center - lo
+
+
+def luma(img: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+
+def to_u8(img: np.ndarray) -> np.ndarray:
+    return np.clip(img * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
+# ---------------------------------------------------------------- alignment
+
+_DIS = None
+
+
+def dis():
+    global _DIS
+    if _DIS is None:
+        d = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        d.setFinestScale(0)          # full resolution flow
+        d.setPatchSize(8)
+        d.setPatchStride(3)
+        d.setGradientDescentIterations(25)
+        d.setVariationalRefinementIterations(5)
+        d.setVariationalRefinementAlpha(20.0)
+        d.setUseSpatialPropagation(True)
+        _DIS = d
+    return _DIS
+
+
+def flow(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Dense flow f with a(x) ~ b(x + f(x)); inputs are float luma [0,1]."""
+    return dis().calc(to_u8(a), to_u8(b), None)
+
+
+def warp(img: np.ndarray, f: np.ndarray) -> np.ndarray:
+    """Sample img at x + f(x)."""
+    h, w = f.shape[:2]
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    return cv2.remap(img, gx + f[..., 0], gy + f[..., 1], cv2.INTER_CUBIC,
+                     borderMode=cv2.BORDER_REFLECT)
+
+
+def fb_error(f_ab: np.ndarray, f_ba: np.ndarray) -> np.ndarray:
+    """Forward-backward consistency error in pixels."""
+    back = warp(f_ba, f_ab)
+    return np.linalg.norm(f_ab + back, axis=2)
+
+
+# ---------------------------------------------------------------- robustness
+
+def noise_sigma(y: np.ndarray) -> float:
+    """Rough noise/artefact level of a luma image (MAD of Laplacian-ish residual)."""
+    hp = y - cv2.GaussianBlur(y, (0, 0), 1.0)
+    return float(np.median(np.abs(hp)) / 0.6745) + 1e-4
+
+
+def robustness(ref: np.ndarray, al: np.ndarray, fbe: np.ndarray, sigma: float,
+               k: float = 3.0) -> np.ndarray:
+    """Per-pixel weight in [0,1] for an aligned neighbour.
+
+    Compares low-passed colour so compression noise does not count as mismatch;
+    kills pixels with large forward-backward flow error (occlusions)."""
+    d = cv2.GaussianBlur(ref, (0, 0), 1.5) - cv2.GaussianBlur(al, (0, 0), 1.5)
+    d2 = np.sum(d * d, axis=2)
+    s = k * max(sigma, 0.004)
+    w = np.exp(-d2 / (2 * s * s))
+    w *= np.exp(-(fbe / 0.75) ** 2)
+    # erode bad areas a little so the edges of occlusions are also rejected
+    w = cv2.erode(w, np.ones((3, 3), np.uint8))
+    return w.astype(np.float32)
+
+
+def sharpness(y: np.ndarray) -> float:
+    return float(cv2.Laplacian(y, cv2.CV_32F).var())
+
+
+# ---------------------------------------------------------------- merging
+
+def align_stack(frames, ref_i, sharp_weight=True):
+    """Align all frames to frames[ref_i].
+
+    Returns list of dicts with aligned image, weight map, the neighbour->ref flow
+    (for splatting) and the neighbour image itself."""
+    ref = frames[ref_i]
+    ry = luma(ref)
+    sig = noise_sigma(ry)
+    s_ref = sharpness(cv2.GaussianBlur(ry, (0, 0), 1.0))
+    out = []
+    for i, f in enumerate(frames):
+        if i == ref_i:
+            h, w = ry.shape
+            out.append(dict(i=i, img=f, aligned=f, w=np.ones((h, w), np.float32),
+                            f_nr=np.zeros((h, w, 2), np.float32), w_nb=np.ones((h, w), np.float32),
+                            fw=1.0))
+            continue
+        y = luma(f)
+        f_rn = flow(ry, y)      # ref(x) ~ nb(x + f_rn)
+        f_nr = flow(y, ry)      # nb(x)  ~ ref(x + f_nr)
+        al = warp(f, f_rn)
+        w = robustness(ref, al, fb_error(f_rn, f_nr), sig)
+        # weight for samples in the neighbour's own grid (used by the 2x splat)
+        w_nb = warp(w[..., None], f_nr)[..., 0] if w.ndim == 2 else w
+        w_nb = np.clip(w_nb, 0, 1)
+        fw = 1.0
+        if sharp_weight:
+            s = sharpness(cv2.GaussianBlur(y, (0, 0), 1.0))
+            fw = float(np.clip(s / (s_ref + 1e-9), 0.25, 1.0)) ** 2
+        # temporal distance falloff: far frames are more likely to be wrong
+        fw *= 1.0 / (1.0 + 0.05 * abs(i - ref_i))
+        out.append(dict(i=i, img=f, aligned=al, w=w * fw, f_nr=f_nr, w_nb=w_nb * fw, fw=fw))
+    return out, sig
+
+
+def merge_1x(stack) -> np.ndarray:
+    num = np.zeros_like(stack[0]["aligned"])
+    den = np.zeros(stack[0]["aligned"].shape[:2], np.float32)
+    for s in stack:
+        num += s["aligned"] * s["w"][..., None]
+        den += s["w"]
+    return num / den[..., None]
+
+
+def merge_2x(stack, ref_img, scale=2, sigma_k=0.55) -> np.ndarray:
+    """Kernel splatting onto a scale-x grid.
+
+    Every pixel of every frame is a sample of the scene at a sub-pixel position
+    (x + f_nr(x)) in reference coordinates. Each sample is spread onto the
+    nearby high-res pixels with a Gaussian of sigma_k (in high-res pixels)."""
+    h, w = ref_img.shape[:2]
+    H, W = h * scale, w * scale
+    num = np.zeros((H * W, 3), np.float64)
+    den = np.zeros(H * W, np.float64)
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    # pixel centres: low-res pixel x covers [x-0.5, x+0.5] -> hi-res centre (x+0.5)*s-0.5
+    for s in stack:
+        px = (gx + s["f_nr"][..., 0] + 0.5) * scale - 0.5
+        py = (gy + s["f_nr"][..., 1] + 0.5) * scale - 0.5
+        ws = s["w_nb"]
+        ok = (ws > 0.02) & (px > -0.5) & (py > -0.5) & (px < W - 0.5) & (py < H - 0.5)
+        px, py, ws = px[ok], py[ok], ws[ok]
+        col = s["img"][ok].astype(np.float64)
+        bx, by = np.floor(px).astype(np.int64), np.floor(py).astype(np.int64)
+        for dy in (-1, 0, 1, 2):
+            for dx in (-1, 0, 1, 2):
+                tx, ty = bx + dx, by + dy
+                inb = (tx >= 0) & (ty >= 0) & (tx < W) & (ty < H)
+                d2 = (tx - px) ** 2 + (ty - py) ** 2
+                k = np.exp(-d2 / (2 * sigma_k ** 2)) * ws
+                k = np.where(inb, k, 0.0)
+                idx = np.where(inb, ty * W + tx, 0)
+                den += np.bincount(idx, weights=k, minlength=H * W)
+                for c in range(3):
+                    num[:, c] += np.bincount(idx, weights=k * col[:, c], minlength=H * W)
+    den = den.reshape(H, W)
+    num = num.reshape(H, W, 3)
+    up = cv2.resize(ref_img, (W, H), interpolation=cv2.INTER_CUBIC)
+    # blend with bicubic where support is thin
+    conf = np.clip(den / 0.5, 0, 1)[..., None]
+    out = np.where(den[..., None] > 1e-6, num / np.maximum(den, 1e-6)[..., None], up)
+    return (conf * out + (1 - conf) * up).astype(np.float32)
+
+
+def unsharp(img: np.ndarray, amount: float, radius: float = 1.0) -> np.ndarray:
+    if amount <= 0:
+        return img
+    blur = cv2.GaussianBlur(img, (0, 0), radius)
+    return np.clip(img + amount * (img - blur), 0, 1)
+
+
+def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55):
+    stack, sig = align_stack(frames, ref_i)
+    if scale == 1:
+        out = merge_1x(stack)
+        sharpen = 0.3 if sharpen is None else sharpen
+    else:
+        out = merge_2x(stack, frames[ref_i], scale, sigma_k)
+        sharpen = 0.6 if sharpen is None else sharpen
+    return unsharp(out, sharpen, 1.0 * scale), stack
+
+
+# ---------------------------------------------------------------- cli
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("video")
+    ap.add_argument("frame", type=int)
+    ap.add_argument("-r", "--radius", type=int, default=4)
+    ap.add_argument("--scale", type=int, default=1, choices=(1, 2))
+    ap.add_argument("--sharpen", type=float, default=None)
+    ap.add_argument("-o", "--out", default="sharp.png")
+    ap.add_argument("--raw", help="also save the plain paused frame here")
+    a = ap.parse_args(argv)
+    frames, ri = read_frames(a.video, a.frame, a.radius)
+    out, _ = enhance(frames, ri, a.scale, a.sharpen)
+    cv2.imwrite(a.out, to_u8(out))
+    if a.raw:
+        cv2.imwrite(a.raw, to_u8(frames[ri]))
+    print(f"wrote {a.out} ({len(frames)} frames merged)")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
