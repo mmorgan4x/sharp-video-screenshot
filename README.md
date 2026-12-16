@@ -5,7 +5,7 @@ Pause a video and get a still that's cleaner than the paused frame. The tool ali
 Idea notes: github.com/mmorgan4x/ideas → `ideas/2026-12-04-sharp-video-screenshot`.
 
 ## Result in one line
-On noisy, phone-like footage the screenshot is clearly cleaner: **+1.6 dB PSNR on average, up to +10 dB on very noisy clips**, ahead of OpenCV's temporal NL-means. On heavily compressed web video it **can't recover much**, and it **never makes things worse**. 2x upscaling gains only a little over Lanczos (+0.15 dB).
+On noisy, phone-like footage the screenshot is clearly cleaner: **+1.8 dB PSNR on average, up to +10 dB on very noisy clips**, ahead of OpenCV's temporal NL-means. On heavily compressed web video it **can't recover much**, and it **never makes things worse**. 2x upscaling gains only a little over Lanczos (+0.15 dB).
 
 ![talking head, noisy high-bitrate](docs/johnny_noisy.png)
 ![water + duck, noisy, moving](docs/ducks_noisy.png)
@@ -17,7 +17,7 @@ On noisy, phone-like footage the screenshot is clearly cleaner: **+1.6 dB PSNR o
 3. **Align:** DIS optical flow. Half-res plus pre-blur when the frame is noisy (noise breaks patch matching; this got a static noisy clip from 29.7 to 34.5 dB, near the oracle's 34.9). Full-res when the frame is clean (sub-pixel accuracy).
 4. **Robustness:** reject pixels whose aligned colour doesn't match the reference (occlusion, failed flow). The forward-backward flow check was **dropped**: in flat noisy areas the flow is off by many pixels but the colours still match, and rejecting those pixels threw away most of the denoising.
 5. **Merge (1x):** HDR+-style Wiener merge over 16×16 tiles in the frequency domain (Hasinoff et al. 2016), using a per-frequency noise spectrum (codec noise is coloured). Where a frame differs from the reference by more than the noise, the reference wins. `c` scales with the noise level, so clean footage passes through untouched.
-6. **Finish:** light NL-means (h=3) to remove the low-frequency blotches left by codec-copied noise.
+6. **Finish:** a light bilateral filter (9 px, colour σ 20/255) to remove the low-frequency blotches left by codec-copied noise. It beat NL-means h=3 on both test sets (30.81 vs 30.63 dB noisy, 26.55 vs 26.47 compressed) and is easy to port.
 7. **2x (optional):** iterative back-projection (Irani & Peleg 1991) from the denoised Lanczos upscale, 10 iterations, ignoring residuals much larger than the noise.
 
 About 7 s per 720p frame on CPU (numpy). Fine for a prototype; WebGPU and Metal ports would be far faster.
@@ -27,11 +27,11 @@ Ground truth is lossless Xiph clips (first 40 frames, 720p). Inputs are degraded
 
 | set | what it simulates | paused frame | OpenCV temporal NLM | **ours** |
 |---|---|---|---|---|
-| `nz` 1x | phone video: sensor noise + H.264 CRF 23 (~0.27 bit/px ≈ 1080p30 @ 17 Mbps) | 28.91 dB | 30.12 | **30.54** |
-| `cq` 1x | heavily compressed web video (CRF 34, no noise) | 26.37 | 26.30 | **26.38** |
+| `nz` 1x | phone video: sensor noise + H.264 CRF 23 (~0.27 bit/px ≈ 1080p30 @ 17 Mbps) | 28.91 dB | 30.12 | **30.75** |
+| `cq` 1x | heavily compressed web video (CRF 34, no noise) | 26.37 | 26.30 | **26.45** |
 | `la` 2x | half-res (pixel binning) + CRF 26, scored at full res | Lanczos 25.71 | – | **25.85** |
 
-Ours beats OpenCV temporal NLM on 6 of 7 clips on `nz` (it loses by 0.13 dB on the static talking head) and has higher SSIM (0.867 vs 0.858).
+Ours beats OpenCV temporal NLM on 6 of 7 clips on `nz` (it loses by 0.7 dB on the static talking head, where NLM's spatial smoothing of the flat background pays off) and has higher SSIM (0.871 vs 0.858).
 
 **Where it helps (bitrate sweep, `docs/results/sweep_crf.txt`, plain mean merge):**
 - With sensor noise and decent bitrate (CRF 14–18, e.g. high-bitrate camera files or low light): +4 to +6 dB, up to +10 dB with the full pipeline (talking head 26.4 → 37.0 dB).
@@ -56,8 +56,8 @@ Footage: "Kaaba at Night (video) - Sep 28, 2016" by Hamza Khan, CC BY 3.0; "Nigh
 - Denoising also smooths fine texture a little (skin, grass); see the talking-head crop. Expose a strength slider.
 
 ## Browser demo (`web/`)
-Drag-and-drop page: pause a video, press Capture, compare with a slider, save the PNG. Everything runs locally in the browser; nothing is uploaded. `web/sharp.js` is a plain-JS port: pyramidal dense Lucas–Kanade flow at half resolution, colour robustness, and the Wiener merge on 16×16 FFT tiles (no NLM finish). It runs in a worker pool, with a main-thread fallback.
-- Scores: Node `tools/node_eval.mjs` gives +1.0 dB on noisy clips. In headless Chrome, a 720p capture takes about 8 s (stockholm +0.9 dB; noisy talking head +6.3 dB, 26.3 → 32.6).
+Drag-and-drop page: pause a video, press Capture, compare with a slider, save the PNG. Everything runs locally in the browser; nothing is uploaded. `web/sharp.js` is a plain-JS port: pyramidal dense Lucas–Kanade flow at half resolution, colour robustness, and the Wiener merge on 16×16 FFT tiles, plus the bilateral finish. It runs in a worker pool, with a main-thread fallback.
+- Scores: Node `tools/node_eval.mjs` gives +1.52 dB on `nz` (Python: +1.84; the JS Lucas–Kanade flow is a bit weaker than DIS on parkrun). In headless Chrome, a 720p capture takes about 8–12 s (noisy talking head +8.7 dB, 26.3 → 35.0).
 - Run locally: `python -m http.server` in the repo root, then open http://127.0.0.1:8000/web/ (module workers need http, not file://).
 - Private claude.ai copy: https://claude.ai/artifact/3LPeBAuEWJduzvBkou6o9F
 - Test: `node tools/browser_test.mjs data/nz/720p5994_stockholm_ter.mp4 0.41 59.94 out/browser` (headless Chrome over CDP; the `?test=` hook captures and returns PNGs).
@@ -73,7 +73,7 @@ python -m venv .venv
 
 ## Use
 ```
-.venv/Scripts/python sharpvid.py VIDEO FRAME [-r 4] [--scale 1|2] [--denoise 3] -o out.png --raw paused.png
+.venv/Scripts/python sharpvid.py VIDEO FRAME [-r 4] [--scale 1|2] [--denoise 20] -o out.png --raw paused.png
 .venv/Scripts/python sharpvid.py my_night_clip.mp4 --at 12.5 --compare side_by_side.png   # try your own video
 .venv/Scripts/python eval.py --crops                 # 1x on nz + 2x on la, tables + crops in out/
 .venv/Scripts/python eval.py --modes 1x --set1x cq   # compressed-only set

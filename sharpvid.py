@@ -365,22 +365,26 @@ def unsharp(img: np.ndarray, amount: float, radius: float = 1.0) -> np.ndarray:
     return np.clip(img + amount * (img - blur), 0, 1)
 
 
-def spatial_denoise(img, h):
-    """Final light NL-means pass (Buades et al. 2005): removes the low-frequency
-    blotches left by codec-copied noise, which no temporal merge can see."""
-    if h <= 0:
+def spatial_denoise(img, strength, method="bilateral"):
+    """Final light spatial pass: removes the low-frequency blotches left by
+    codec-copied noise, which no temporal merge can see.
+    bilateral: strength = colour sigma in 1/255 (default 20), 9 px window, sigma_s 3.
+    nlm: strength = NL-means h (Buades et al. 2005)."""
+    if strength <= 0:
         return img
-    return cv2.fastNlMeansDenoisingColored(to_u8(img), None, h, h, 7, 21).astype(np.float32) / 255.0
+    if method == "nlm":
+        return cv2.fastNlMeansDenoisingColored(to_u8(img), None, strength, strength, 7, 21).astype(np.float32) / 255.0
+    return cv2.bilateralFilter(img.astype(np.float32), 9, strength / 255.0, 3)
 
 
-def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener", denoise=3.0):
+def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener", denoise=20.0, denoise_method="bilateral"):
     stack, sig = align_stack(frames, ref_i, backward=scale > 1)
     if scale == 1:
         out = merge_wiener(stack, sigma=sig) if method == "wiener" else merge_1x(stack)
-        out = spatial_denoise(out, denoise)
+        out = spatial_denoise(out, denoise, denoise_method)
         sharpen = 0.0 if sharpen is None else sharpen
     else:
-        base = spatial_denoise(merge_wiener(stack, sigma=sig), denoise)
+        base = spatial_denoise(merge_wiener(stack, sigma=sig), denoise, denoise_method)
         out = merge_sr(stack, frames[ref_i], scale, sigma=sig, base=base) if method == "wiener" else merge_2x(stack, frames[ref_i], scale, sigma_k)
         sharpen = 0.0 if sharpen is None else sharpen
     return unsharp(out, sharpen, 1.0 * scale), stack
@@ -397,7 +401,7 @@ def main(argv=None):
     ap.add_argument("-r", "--radius", type=int, default=4)
     ap.add_argument("--scale", type=int, default=1, choices=(1, 2))
     ap.add_argument("--sharpen", type=float, default=None)
-    ap.add_argument("--denoise", type=float, default=3.0, help="final NL-means strength (0 = off)")
+    ap.add_argument("--denoise", type=float, default=20.0, help="final bilateral colour sigma in 1/255 (0 = off)")
     ap.add_argument("-o", "--out", default="sharp.png")
     ap.add_argument("--raw", help="also save the plain paused frame here")
     a = ap.parse_args(argv)

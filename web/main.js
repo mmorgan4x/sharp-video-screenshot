@@ -120,6 +120,7 @@ async function runHere(m) {
   if (m.job === "noise") return { sigma: lib.temporalNoise(lib.luma(m.ref), m.nbs.map(lib.luma), m.ref.w, m.ref.h), sRef: lib.sharpnessOf(m.ref) };
   if (m.job === "align") { const r = lib.alignOne(m.ref, lib.luma(m.ref), m.nb, m.sigma, m.dist, m.sRef); return { aligned: r.aligned, w: r.w, fw: r.fw }; }
   if (m.job === "merge") return { p: lib.mergeChannel(m.refP, m.items, m.w, m.h, m.sigma) };
+  if (m.job === "finish") return { c: lib.bilateral(m.img, m.y0, m.y1) };
 }
 function run(msg, transfer = []) {
   if (noWorkers) return new Promise((r) => setTimeout(r, 0)).then(() => runHere(msg));
@@ -178,8 +179,12 @@ async function capture() {
       job: "merge", refP: ref.c[ch].slice(), w, h, sigma,
       items: list.map((a) => ({ p: a.aligned.c[ch], w: a.w, fw: a.fw })),
     })));
+    status("Finishing…"); progress(0.92);
+    const merged = { w, h, c: chans.map((m) => m.p) }, bands = 4, step = Math.ceil(h / bands);
+    const parts = await Promise.all(Array.from({ length: bands }, (_, b) => run({ job: "finish", img: merged, y0: b * step, y1: Math.min(h, (b + 1) * step) })));
+    const fin = [0, 1, 2].map((ch) => { const p = new Float32Array(w * h); parts.forEach((pt, b) => p.set(pt.c[ch], b * step * w)); return p; });
     progress(1);
-    show(ref, { w, h, c: chans.map((m) => m.p) }, w, h);
+    show(ref, { w, h, c: fin }, w, h);
     const secs = ((performance.now() - t) / 1000).toFixed(1);
     status(`Done in ${secs}s: ${frames.length} frames merged, noise â‰ˆ ${(sigma * 255).toFixed(1)}/255${sigma * 255 < 1 ? " (little noise to remove: expect a small change)" : ""}. Drag the slider to compare.`);
   } catch (e) {
