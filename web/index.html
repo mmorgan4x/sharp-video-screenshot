@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sharp video screenshot</title>
+<style>
+  :root { --bg: #111317; --panel: #1a1d23; --line: #2a2e36; --text: #e8e9ec; --muted: #9aa0aa; --accent: #6ea8ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); margin: 0 0 22px; }
+  #drop { border: 1.5px dashed var(--line); border-radius: 10px; padding: 34px; text-align: center; color: var(--muted); background: var(--panel); }
+  #drop.over { border-color: var(--accent); color: var(--text); }
+  #drop label { color: var(--accent); cursor: pointer; text-decoration: underline; }
+  body.loaded #drop { padding: 10px; font-size: 13px; }
+  video { width: 100%; max-height: 62vh; background: #000; border-radius: 8px; margin-top: 14px; display: none; }
+  body.loaded video { display: block; }
+  .bar { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+  body:not(.loaded) .bar { display: none; }
+  button { background: var(--accent); color: #0b1020; border: 0; border-radius: 8px; padding: 9px 18px; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: progress; }
+  select, input[type=number] { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; }
+  input[type=number] { width: 80px; }
+  .opt { color: var(--muted); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+  #status { color: var(--muted); font-size: 14px; min-height: 1.5em; }
+  .track { height: 3px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: 6px; }
+  #bar { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  #out { margin-top: 22px; }
+  .cmpwrap { overflow: auto; max-height: 80vh; border-radius: 8px; background: #000; }
+  #cmp { width: 100%; display: block; cursor: zoom-in; }
+  #cmp.zoom { width: auto; cursor: zoom-out; image-rendering: pixelated; }
+  .labels { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; margin-top: 6px; }
+  #slider { width: 100%; }
+  .links { display: flex; gap: 18px; margin-top: 10px; }
+  a { color: var(--accent); }
+  .note { color: var(--muted); font-size: 13px; margin-top: 30px; border-top: 1px solid var(--line); padding-top: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sharp video screenshot</h1>
+  <p class="sub">Pause a video and get a cleaner still. The frames around the pause are aligned and merged in your browser; nothing is uploaded, and no AI invents detail.</p>
+
+  <div id="drop">Drop a video here or <label>choose a file<input id="file" type="file" accept="video/*" hidden></label></div>
+  <video id="video" controls playsinline muted></video>
+
+  <div class="bar">
+    <button id="go">Capture</button>
+    <span class="opt">Frames each side
+      <select id="radius"><option>2</option><option>3</option><option selected>4</option><option>6</option></select></span>
+    <span class="opt">FPS <input id="fps" type="number" value="30" step="0.01" min="1" title="Detected while the video plays"></span>
+    <div style="flex:1; min-width: 200px">
+      <div id="status"></div>
+      <div class="track"><div id="bar"></div></div>
+    </div>
+  </div>
+
+  <section id="out" hidden>
+    <div class="cmpwrap"><canvas id="cmp" title="Click to toggle 1:1 zoom"></canvas></div>
+    <input id="slider" type="range" min="0" max="100" value="50">
+    <div class="labels"><span>◀ paused frame</span><span>enhanced ▶</span></div>
+    <div class="links"><a id="download" href="#">Download enhanced PNG</a><a id="download-raw" href="#">Download paused frame</a></div>
+  </section>
+
+  <p class="note">Works best on noisy footage: low light, indoor, high-bitrate camera files. On heavily compressed web video there's little to recover, and the result stays close to the paused frame. Videos above 1080p are processed at 1080p.</p>
+</main>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

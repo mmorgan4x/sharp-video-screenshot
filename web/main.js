@@ -1,0 +1,220 @@
+// UI: load a local video, pause, grab frames around the pause, enhance in workers.
+// Nothing leaves the browser.
+const $ = (s) => document.querySelector(s);
+const video = $("#video"), drop = $("#drop"), file = $("#file"), go = $("#go"), statusEl = $("#status"), bar = $("#bar");
+const radiusSel = $("#radius"), fpsIn = $("#fps"), out = $("#out"), cmp = $("#cmp"), slider = $("#slider"), dl = $("#download"), dlRaw = $("#download-raw");
+const MAX_PIXELS = 1920 * 1080;
+let workers = [], fpsSamples = [];
+
+// --------------------------------------------------------- loading
+function load(f) {
+  if (!f) return;
+  video.src = URL.createObjectURL(f);
+  document.body.classList.add("loaded");
+  out.hidden = true;
+  fpsSamples = [];
+  status(`${f.name}: play or scrub to the moment you want, pause, then press Capture.`);
+}
+file.onchange = () => load(file.files[0]);
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); load(e.dataTransfer.files[0]); };
+
+// frame-rate detection while the video plays (requestVideoFrameCallback)
+function watchFps() {
+  if (!("requestVideoFrameCallback" in HTMLVideoElement.prototype)) return;
+  let last = null;
+  const cb = (_, md) => {
+    if (last && !video.paused) {
+      const d = (md.mediaTime - last.mediaTime) / Math.max(1, md.presentedFrames - last.presentedFrames);
+      if (d > 0.004 && d < 0.2) {
+        fpsSamples.push(d);
+        if (fpsSamples.length > 4) {
+          const s = [...fpsSamples].sort((a, b) => a - b), med = s[s.length >> 1];
+          fpsIn.value = (1 / med).toFixed(2);
+        }
+      }
+    }
+    last = md;
+    video.requestVideoFrameCallback(cb);
+  };
+  video.requestVideoFrameCallback(cb);
+}
+watchFps();
+
+function status(s) { statusEl.textContent = s; }
+function progress(f) { bar.style.width = `${Math.round(f * 100)}%`; }
+
+// --------------------------------------------------------- frame grabbing
+const grabCanvas = document.createElement("canvas");
+const gctx = grabCanvas.getContext("2d", { willReadFrequently: true });
+
+function seek(t) {
+  return new Promise((res) => {
+    let done = false;
+    const finish = (md) => { if (!done) { done = true; res(md || null); } };
+    video.addEventListener("seeked", () => {
+      if ("requestVideoFrameCallback" in video) {
+        video.requestVideoFrameCallback((_, md) => finish(md));
+        setTimeout(() => finish(null), 400);   // paused seeks may not fire a callback
+      } else finish(null);
+    }, { once: true });
+    video.currentTime = t;
+  });
+}
+
+function sizeFor(w, h) {
+  const k = Math.min(1, Math.sqrt(MAX_PIXELS / (w * h)));
+  return [Math.round(w * k) & ~1, Math.round(h * k) & ~1];
+}
+
+function toPlanar(data, w, h) {
+  const n = w * h, c = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
+  for (let i = 0; i < n; i++) { c[0][i] = data[4 * i] / 255; c[1][i] = data[4 * i + 1] / 255; c[2][i] = data[4 * i + 2] / 255; }
+  return { w, h, c };
+}
+
+async function grabFrames(t0, r, fps) {
+  const [w, h] = sizeFor(video.videoWidth, video.videoHeight);
+  grabCanvas.width = w; grabCanvas.height = h;
+  const frames = [], seen = new Set();
+  let ri = -1;
+  for (let k = -r; k <= r; k++) {
+    const t = t0 + k / fps;
+    if (t < 0 || t > video.duration) continue;
+    const md = await seek(t);
+    gctx.drawImage(video, 0, 0, w, h);
+    const d = gctx.getImageData(0, 0, w, h).data;
+    // skip duplicates (a seek that landed on the same frame)
+    let hsh = 0; for (let i = 0; i < d.length; i += 997) hsh = (hsh * 31 + d[i]) | 0;
+    const key = md ? md.mediaTime.toFixed(4) : String(hsh);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (k === 0) ri = frames.length;
+    frames.push(toPlanar(d, w, h));
+    status(`Reading frames… ${frames.length}`);
+    progress(0.1 * (k + r + 1) / (2 * r + 1));
+  }
+  await seek(t0);
+  return { frames, ri, w, h };
+}
+
+// --------------------------------------------------------- worker pool
+function pool() {
+  if (workers.length) return workers;
+  const n = Math.max(2, Math.min(8, (navigator.hardwareConcurrency || 4) - 1));
+  for (let i = 0; i < n; i++) {
+    const wk = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    wk.busy = null;
+    workers.push(wk);
+  }
+  return workers;
+}
+let jobId = 0;
+function run(msg, transfer = []) {
+  return new Promise((res, rej) => {
+    const ws = pool();
+    const tryStart = () => {
+      const wk = ws.find((w) => !w.busy);
+      if (!wk) return setTimeout(tryStart, 20);
+      const id = ++jobId;
+      wk.busy = id;
+      wk.onmessage = (e) => {
+        wk.busy = null;
+        e.data.error ? rej(new Error(e.data.error)) : res(e.data);
+      };
+      wk.postMessage({ ...msg, id }, transfer);
+    };
+    tryStart();
+  });
+}
+const clone = (img) => ({ w: img.w, h: img.h, c: img.c.map((p) => p.slice()) });
+
+// --------------------------------------------------------- pipeline
+async function capture() {
+  if (!video.src) return;
+  video.pause();
+  go.disabled = true;
+  const t0 = video.currentTime, r = +radiusSel.value, fps = +fpsIn.value || 30;
+  const t = performance.now();
+  try {
+    const { frames, ri, w, h } = await grabFrames(t0, r, fps);
+    if (frames.length < 2) throw new Error("Could not read neighbouring frames (seeking failed).");
+    const ref = frames[ri];
+    status("Measuring noise…"); progress(0.12);
+    const nbs = [ri - 1, ri + 1].filter((j) => j >= 0 && j < frames.length).map((j) => clone(frames[j]));
+    const { sigma, sRef } = await run({ job: "noise", ref: clone(ref), nbs });
+    let done = 0;
+    status(`Aligning ${frames.length - 1} frames…`);
+    const als = await Promise.all(frames.map((f, i) => i === ri ? null :
+      run({ job: "align", ref: clone(ref), nb: f, sigma, dist: i - ri, sRef }).then((a) => {
+        done++; progress(0.12 + 0.6 * done / (frames.length - 1));
+        status(`Aligning frames… ${done}/${frames.length - 1}`);
+        return a;
+      })));
+    status("Merging…");
+    const list = als.filter(Boolean);
+    const chans = await Promise.all([0, 1, 2].map((ch) => run({
+      job: "merge", refP: ref.c[ch].slice(), w, h, sigma,
+      items: list.map((a) => ({ p: a.aligned.c[ch], w: a.w, fw: a.fw })),
+    })));
+    progress(1);
+    show(ref, { w, h, c: chans.map((m) => m.p) }, w, h);
+    const secs = ((performance.now() - t) / 1000).toFixed(1);
+    status(`Done in ${secs}s: ${frames.length} frames merged, noise ≈ ${(sigma * 255).toFixed(1)}/255${sigma * 255 < 1 ? " (little noise to remove: expect a small change)" : ""}. Drag the slider to compare.`);
+  } catch (e) {
+    console.error(e);
+    status("Error: " + e.message);
+  } finally {
+    go.disabled = false;
+  }
+}
+go.onclick = capture;
+
+// --------------------------------------------------------- output
+function toCanvas(img) {
+  const c = document.createElement("canvas"); c.width = img.w; c.height = img.h;
+  const ctx = c.getContext("2d"), id = ctx.createImageData(img.w, img.h), d = id.data;
+  for (let i = 0, n = img.w * img.h; i < n; i++) {
+    d[4 * i] = Math.round(Math.min(1, Math.max(0, img.c[0][i])) * 255);
+    d[4 * i + 1] = Math.round(Math.min(1, Math.max(0, img.c[1][i])) * 255);
+    d[4 * i + 2] = Math.round(Math.min(1, Math.max(0, img.c[2][i])) * 255);
+    d[4 * i + 3] = 255;
+  }
+  ctx.putImageData(id, 0, 0);
+  return c;
+}
+let before = null, after = null;
+function show(raw, res, w, h) {
+  before = toCanvas(raw); after = toCanvas(res);
+  cmp.width = w; cmp.height = h;
+  out.hidden = false;
+  draw();
+  after.toBlob((b) => { dl.href = URL.createObjectURL(b); dl.download = "sharp-frame.png"; });
+  before.toBlob((b) => { dlRaw.href = URL.createObjectURL(b); dlRaw.download = "paused-frame.png"; });
+  out.scrollIntoView({ behavior: "smooth" });
+}
+function draw() {
+  if (!before) return;
+  const ctx = cmp.getContext("2d"), x = Math.round(cmp.width * slider.value / 100);
+  ctx.drawImage(before, 0, 0);
+  ctx.drawImage(after, x, 0, cmp.width - x, cmp.height, x, 0, cmp.width - x, cmp.height);
+  ctx.fillStyle = "#fff"; ctx.fillRect(x - 1, 0, 2, cmp.height);
+}
+slider.oninput = draw;
+// zoom: click the image to toggle 1:1 pixels
+cmp.onclick = () => cmp.classList.toggle("zoom");
+
+// --------------------------------------------------------- automated test hook
+// ?test=<video url>&t=<seconds>&fps=<fps>: load, capture, expose PNGs on window.__test
+(async () => {
+  const q = new URLSearchParams(location.search);
+  if (!q.get("test")) return;
+  const b = await (await fetch(q.get("test"))).blob();
+  load(new File([b], "test.mp4"));
+  await new Promise((r) => video.addEventListener("loadeddata", r, { once: true }));
+  if (q.get("fps")) fpsIn.value = q.get("fps");
+  await seek(+q.get("t") || 0);
+  await capture();
+  window.__test = { status: statusEl.textContent, after: after && after.toDataURL("image/png"), before: before && before.toDataURL("image/png") };
+})();
