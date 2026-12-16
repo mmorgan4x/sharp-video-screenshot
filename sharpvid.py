@@ -391,7 +391,9 @@ def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener",
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("video")
-    ap.add_argument("frame", type=int)
+    ap.add_argument("frame", nargs="?", type=int, help="frame index (or use --at)")
+    ap.add_argument("--at", type=float, help="time in seconds instead of a frame index")
+    ap.add_argument("--compare", help="also save a side-by-side paused | enhanced image here")
     ap.add_argument("-r", "--radius", type=int, default=4)
     ap.add_argument("--scale", type=int, default=1, choices=(1, 2))
     ap.add_argument("--sharpen", type=float, default=None)
@@ -399,11 +401,21 @@ def main(argv=None):
     ap.add_argument("-o", "--out", default="sharp.png")
     ap.add_argument("--raw", help="also save the plain paused frame here")
     a = ap.parse_args(argv)
+    if a.frame is None:
+        if a.at is None:
+            ap.error("give FRAME or --at SECONDS")
+        cap = cv2.VideoCapture(a.video); fps = cap.get(cv2.CAP_PROP_FPS) or 30.0; cap.release()
+        a.frame = int(round(a.at * fps))
     frames, ri = read_frames(a.video, a.frame, a.radius)
     out, _ = enhance(frames, ri, a.scale, a.sharpen, denoise=a.denoise)
     cv2.imwrite(a.out, to_u8(out))
     if a.raw:
         cv2.imwrite(a.raw, to_u8(frames[ri]))
+    if a.compare:
+        raw = frames[ri]
+        if raw.shape != out.shape:
+            raw = cv2.resize(raw, (out.shape[1], out.shape[0]), interpolation=cv2.INTER_LANCZOS4)
+        cv2.imwrite(a.compare, to_u8(np.hstack([raw, out])))
     print(f"wrote {a.out} ({len(frames)} frames merged)")
 
 

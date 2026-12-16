@@ -67,6 +67,7 @@ python -m venv .venv
 ## Use
 ```
 .venv/Scripts/python sharpvid.py VIDEO FRAME [-r 4] [--scale 1|2] [--denoise 3] -o out.png --raw paused.png
+.venv/Scripts/python sharpvid.py my_night_clip.mp4 --at 12.5 --compare side_by_side.png   # try your own video
 .venv/Scripts/python eval.py --crops                 # 1x on nz + 2x on la, tables + crops in out/
 .venv/Scripts/python eval.py --modes 1x --set1x cq   # compressed-only set
 .venv/Scripts/python viz.py CLIP VIDEO OUT.png [cx cy size zoom]
