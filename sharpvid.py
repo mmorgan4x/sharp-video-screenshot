@@ -155,7 +155,7 @@ def sharpness(y: np.ndarray) -> float:
 
 # ---------------------------------------------------------------- merging
 
-def align_stack(frames, ref_i, sharp_weight=True):
+def align_stack(frames, ref_i, sharp_weight=True, backward=True):
     """Align all frames to frames[ref_i].
 
     Returns list of dicts with aligned image, weight map, the neighbour->ref flow
@@ -179,7 +179,8 @@ def align_stack(frames, ref_i, sharp_weight=True):
         y = luma(f)
         fy, fry = (cv2.GaussianBlur(y, (0, 0), pre), cv2.GaussianBlur(ry, (0, 0), pre)) if pre > 0 else (y, ry)
         f_rn = flow(fry, fy, finest)    # ref(x) ~ nb(x + f_rn)
-        f_nr = flow(fy, fry, finest)    # nb(x)  ~ ref(x + f_nr)
+        # nb(x) ~ ref(x + f_nr): only needed to place samples for super-resolution
+        f_nr = flow(fy, fry, finest) if backward else -f_rn
         al = warp(f, f_rn)
         w = robustness(ref, al, None, sig)
         # weight for samples in the neighbour's own grid (used by the 2x splat)
@@ -373,7 +374,7 @@ def spatial_denoise(img, h):
 
 
 def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener", denoise=3.0):
-    stack, sig = align_stack(frames, ref_i)
+    stack, sig = align_stack(frames, ref_i, backward=scale > 1)
     if scale == 1:
         out = merge_wiener(stack, sigma=sig) if method == "wiener" else merge_1x(stack)
         out = spatial_denoise(out, denoise)

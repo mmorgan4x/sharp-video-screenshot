@@ -42,6 +42,14 @@ Ours beats OpenCV temporal NLM on 6 of 7 clips on `nz` (it loses by 0.13 dB on t
 
 ![2x: bicubic / lanczos / ours / original](docs/mobcal_2x.png)
 
+## Real footage (by eye, no ground truth)
+Two real night videos from Wikimedia Commons, both already web-compressed (VP8, 2 and 7 Mbps). As the sweep predicts, the result is almost the same as the paused frame, and there's **no ghosting** even with a moving crowd. `realviz.py` makes these crops.
+
+![real: moving crowd at night](docs/real_kaaba.png)
+![real: street at night](docs/real_skopje.png)
+
+Footage: "Kaaba at Night (video) - Sep 28, 2016" by Hamza Khan, CC BY 3.0; "Night in Skopje video 2015 1" by Спасимир, CC BY-SA 3.0 (crops above shared under the same licence), both via Wikimedia Commons.
+
 ## Takeaways for the product
 - The honest pitch is **"clean, noise-free screenshot from your own videos"** (low light, indoor, older or action cameras, high-bitrate camera files), not "enhance a blurry Netflix/YouTube frame". On already-compressed web video there's almost nothing to recover without inventing detail, which is what AI upscalers do.
 - Caveat: modern phone ISPs already denoise video temporally in good light, so the biggest gains come in low light. Next step is to test real phone clips (night, indoor).
