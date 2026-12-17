@@ -7,7 +7,8 @@
 //  {job:'merge', refP, items, w, h, sigma}     -> {p} float plane (robust mean, one channel)
 //  {job:'noisemap', ref, nbs:[{p,w}]}          -> {sig} per-pixel noise (brightness-dependent)
 //  {job:'finish', img, sig, y0, y1}            -> {c} adaptive bilateral on rows y0..y1 of img
-import { luma, temporalNoise, alignOne, meanChannel, noiseMap, sharpnessOf, bilateralAdaptive } from "./sharp.js";
+//  {job:'deblur', p, vx, vy, w, h, frac}       -> {p} motion deblur of one channel
+import { luma, temporalNoise, alignOne, meanChannel, noiseMap, sharpnessOf, bilateralAdaptive, deblurChannel } from "./sharp.js";
 
 function toF({ w, h, d }) {
   const n = w * h, c = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
@@ -24,7 +25,9 @@ export function handle(m) {
   }
   if (m.job === "align") {
     const ref = toF(m.ref), r = alignOne(ref, luma(ref), toF(m.nb), m.sigma, m.dist, m.sRef);
-    return { p: r.aligned.c.map(toU8), w: toU8(r.w), fw: r.fw };
+    const out = { p: r.aligned.c.map(toU8), w: toU8(r.w), fw: r.fw };
+    if (Math.abs(m.dist) === 1) { out.fx = r.fx; out.fy = r.fy; }   // velocity for motion deblur
+    return out;
   }
   if (m.job === "merge") {
     const items = m.items.map((a) => ({ p: fromU8(a.p), w: fromU8(a.w), fw: a.fw }));
@@ -35,6 +38,7 @@ export function handle(m) {
     return { sig: noiseMap(luma(ref), m.nbs.map((n) => ({ Y: lum(n.p), w: fromU8(n.w) })), ref.w, ref.h) };
   }
   if (m.job === "finish") return { c: bilateralAdaptive(m.img, m.sig, m.y0, m.y1) };
+  if (m.job === "deblur") return { p: deblurChannel(m.p, m.vx, m.vy, m.w, m.h, m.frac) };
   throw new Error("unknown job " + m.job);
 }
 

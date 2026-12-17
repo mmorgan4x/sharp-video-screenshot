@@ -352,10 +352,11 @@ export function alignOne(ref, Yref, nb, sigma, dist, sRef) {
   const pre = FLOW_OPTS.pre ?? Math.min(2.0, Math.max(0.7, 0.7 + (sigma - 0.004) / 0.01));
   const [fx, fy] = clean ? lkFlow(Yref, Y, w, h, FLOW_OPTS) : flowHalf(Yref, Y, w, h, pre);
   const aligned = { w, h, c: nb.c.map((p) => warp(p, w, h, fx, fy, true)) };
-  let fw = Math.min(1, Math.max(0.25, sharpness(Y, w, h) / (sRef + 1e-9))) ** 2;
+  // sharpness weight (q=20 as sharpvid.SHARP_Q): shake-blurred neighbours drop out
+  let fw = Math.min(1, sharpness(Y, w, h) / (sRef + 1e-9)) ** 20;
   fw *= 1 / (1 + 0.05 * Math.abs(dist));
   const wt = robustness(ref, aligned, w, h, sigma, fw);
-  return { aligned, w: wt, fw };
+  return { aligned, w: wt, fw, fx, fy };
 }
 
 // ------------------------------------------------------------ FFT tiles
@@ -595,5 +596,87 @@ export function bilateral(img, y0 = 0, y1 = img.h, sc = 20 / 255, ss = 3, r = 4)
     const o = (y - y0) * w + x;
     out[0][o] = sr / sn; out[1][o] = sg / sn; out[2][o] = sb / sn;
   }
+  return out;
+}
+
+// ------------------------------------------------------------ motion deblur (opt-in)
+
+// in-place radix-2 FFT of length n (power of two) on re/im with offset/stride
+function fftN(re, im, off, st, n, inv) {
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { const a = off + i * st, b = off + j * st; let t = re[a]; re[a] = re[b]; re[b] = t; t = im[a]; im[a] = im[b]; im[b] = t; }
+  }
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1, ang = (inv ? 2 : -2) * Math.PI / size;
+    for (let s0 = 0; s0 < n; s0 += size)
+      for (let k = 0; k < half; k++) {
+        const wr = Math.cos(ang * k), wi = Math.sin(ang * k);
+        const a = off + (s0 + k) * st, b = off + (s0 + k + half) * st;
+        const xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
+        re[b] = re[a] - xr; im[b] = im[a] - xi; re[a] += xr; im[a] += xi;
+      }
+  }
+}
+function fft2N(re, im, n, inv = false) {
+  for (let r = 0; r < n; r++) fftN(re, im, r * n, 1, n, inv);
+  for (let c = 0; c < n; c++) fftN(re, im, c, n, n, inv);
+  if (inv) { const k = 1 / (n * n); for (let i = 0; i < n * n; i++) { re[i] *= k; im[i] *= k; } }
+}
+
+// line-blur kernel spectrum for vector (vx, vy) on an n x n grid
+function lineKernel(vx, vy, n) {
+  const re = new Float64Array(n * n), im = new Float64Array(n * n);
+  const L = Math.max(1, Math.ceil(Math.hypot(vx, vy) * 2) + 1);
+  let tot = 0;
+  for (let s = 0; s < L; s++) {
+    const t = L === 1 ? 0 : s / (L - 1) - 0.5, x = t * vx, y = t * vy;
+    const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0;
+    for (const [dx, dy, wt] of [[0, 0, (1 - fx) * (1 - fy)], [1, 0, fx * (1 - fy)], [0, 1, (1 - fx) * fy], [1, 1, fx * fy]]) {
+      re[(((y0 + dy) % n) + n) % n * n + (((x0 + dx) % n) + n) % n] += wt; tot += wt;
+    }
+  }
+  for (let i = 0; i < n * n; i++) re[i] /= tot;
+  fft2N(re, im, n);
+  return [re, im];
+}
+
+// Per-tile Wiener deconvolution along the measured motion (as sharpvid.deblur_motion):
+// X = conj(K) Y / (|K|^2 + lam * D2), D2 = gradient-prior response. Only where the
+// motion is large and coherent within the tile. One channel; vx, vy = px/frame.
+export function deblurChannel(P, vx, vy, w, h, frac = 1.0, lam = 0.3, T = 64, minLen = 2, maxSpread = 0.2) {
+  const S = T / 2, W2 = w + 2 * S + ((S - (w % S)) % S), H2 = h + 2 * S + ((S - (h % S)) % S);
+  const R = padReflect(P, w, h, S, W2, H2), VX = padReflect(vx, w, h, S, W2, H2), VY = padReflect(vy, w, h, S, W2, H2);
+  const nx = (W2 - T) / S + 1, ny = (H2 - T) / S + 1;
+  const win = new Float64Array(T); for (let i = 0; i < T; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * (i + 0.5)) / T);
+  const d2 = new Float64Array(T * T);
+  for (let u = 0; u < T; u++) for (let v = 0; v < T; v++) d2[u * T + v] = (2 - 2 * Math.cos(2 * Math.PI * u / T) + 2 - 2 * Math.cos(2 * Math.PI * v / T)) / 8 + 0.02;
+  const O = new Float32Array(W2 * H2), re = new Float64Array(T * T), im = new Float64Array(T * T);
+  const xs = new Float32Array(T * T / 4), ys = new Float32Array(T * T / 4);
+  for (let ty = 0; ty < ny; ty++) for (let tx = 0; tx < nx; tx++) {
+    const x0 = tx * S, y0 = ty * S;
+    // tile median velocity and spread (subsampled 2x2)
+    let k = 0;
+    for (let y = 0; y < T; y += 2) for (let x = 0; x < T; x += 2) { const i = (y0 + y) * W2 + x0 + x; xs[k] = VX[i]; ys[k] = VY[i]; k++; }
+    const mx = median(xs), my = median(ys);
+    const sp = new Float32Array(k); for (let i = 0; i < k; i++) sp[i] = Math.hypot(xs[i] - mx, ys[i] - my);
+    const spread = median(sp), vm = Math.hypot(mx, my), bx = mx * frac, by = my * frac;
+    for (let y = 0; y < T; y++) for (let x = 0; x < T; x++) { re[y * T + x] = R[(y0 + y) * W2 + x0 + x]; im[y * T + x] = 0; }
+    if (Math.hypot(bx, by) >= minLen && spread <= maxSpread * vm + 0.5) {
+      fft2N(re, im, T);
+      const [kr, ki] = lineKernel(bx, by, T);
+      for (let f = 0; f < T * T; f++) {
+        const den = kr[f] * kr[f] + ki[f] * ki[f] + lam * d2[f];
+        const ar = (kr[f] * re[f] + ki[f] * im[f]) / den, ai = (kr[f] * im[f] - ki[f] * re[f]) / den;   // conj(K) * Y / den
+        re[f] = ar; im[f] = ai;
+      }
+      fft2N(re, im, T, true);
+    }
+    for (let y = 0; y < T; y++) for (let x = 0; x < T; x++) O[(y0 + y) * W2 + x0 + x] += re[y * T + x] * win[y] * win[x];
+  }
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out[y * w + x] = Math.min(1, Math.max(0, O[(y + S) * W2 + x + S]));
   return out;
 }
