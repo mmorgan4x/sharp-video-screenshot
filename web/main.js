@@ -191,6 +191,7 @@ async function capture() {
     status("Merging…");
     const list = als.filter(Boolean);
     const nearest = als.map((a, i) => a && { a, d: Math.abs(i - ri) }).filter(Boolean).sort((x, y) => x.d - y.d).slice(0, 2);
+    const velo = als.map((a, i) => a && a.fx && [i - ri, { fx: a.fx, fy: a.fy }]).filter(Boolean);
     const noiseJob = run({ job: "noisemap", ref, nbs: nearest.map(({ a }) => ({ p: a.p, w: a.w })) });
     const refPlane = (ch) => { const p = new Uint8ClampedArray(w * h); for (let i = 0; i < p.length; i++) p[i] = ref.d[4 * i + ch]; return p; };
     const chans = await Promise.all([0, 1, 2].map((ch) => run({
@@ -208,11 +209,27 @@ async function capture() {
       return run({ job: "finish", img, sig: sig.slice(top * w, bot * w), y0: y0 - top, y1: y1 - top });
     }));
     const fin = [0, 1, 2].map((ch) => { const p = new Float32Array(w * h); parts.forEach((pt, b) => p.set(pt.c[ch], b * step * w)); return p; });
+    // optional motion deblur along the measured velocity (pan / moving subject)
+    const frac = +$("#deblur").value;
+    let deblurred = false;
+    if (frac > 0) {
+      const vxs = [], vys = [];
+      for (const [d, a] of velo) { const sgn = Math.sign(d); vxs.push(a.fx.map((v) => v * sgn)); vys.push(a.fy.map((v) => v * sgn)); }
+      if (vxs.length) {
+        status("Removing motion blur…"); progress(0.96);
+        const vx = vxs.length === 2 ? vxs[0].map((v, i) => (v + vxs[1][i]) / 2) : vxs[0];
+        const vy = vys.length === 2 ? vys[0].map((v, i) => (v + vys[1][i]) / 2) : vys[0];
+        const out = await Promise.all([0, 1, 2].map((ch) => run({ job: "deblur", p: fin[ch], vx, vy, w, h, frac })));
+        out.forEach((o, ch) => { fin[ch] = o.p; });
+        deblurred = true;
+      }
+    }
     progress(1);
     show(paused, { w, h, c: fin }, w, h);
     const secs = ((performance.now() - t) / 1000).toFixed(1);
+    const db = deblurred ? " Motion deblur applied." : "";
     const moved = shift ? ` Used the sharpest nearby frame (${shift > 0 ? "+" : ""}${shift}, ${Math.round(Math.abs(shift) / fps * 1000)} ms ${shift > 0 ? "later" : "earlier"}).` : "";
-    status(`Done in ${secs}s: ${frames.length} frames merged, noise ≈ ${(sigma * 255).toFixed(1)}/255${sigma * 255 < 1 ? " (little noise to remove)" : ""}.${moved} Drag the slider to compare.`);
+    status(`Done in ${secs}s: ${frames.length} frames merged, noise ≈ ${(sigma * 255).toFixed(1)}/255${sigma * 255 < 1 ? " (little noise to remove)" : ""}.${moved}${db} Drag the slider to compare.`);
   } catch (e) {
     console.error(e);
     status("Error: " + e.message);
@@ -267,6 +284,8 @@ cmp.onclick = () => cmp.classList.toggle("zoom");
   load(new File([b], "test.mp4"));
   await new Promise((r) => video.addEventListener("loadeddata", r, { once: true }));
   if (q.get("fps")) fpsIn.value = q.get("fps");
+  if (q.get("deblur")) $("#deblur").value = q.get("deblur");
+  if (q.get("lucky") === "0") $("#lucky").checked = false;
   await seek(+q.get("t") || 0);
   await capture();
   window.__test = { status: statusEl.textContent, after: after && after.toDataURL("image/png"), before: before && before.toDataURL("image/png") };

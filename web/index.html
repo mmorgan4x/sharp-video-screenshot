@@ -71,6 +71,8 @@ a{color:var(--mint-ink)}
       <label class="opt" for="radius">Frames each side
         <select id="radius"><option>2</option><option>3</option><option selected>4</option><option>6</option></select></label>
       <label class="opt" for="lucky"><input id="lucky" type="checkbox" checked style="width:20px;height:20px"> Sharpest nearby frame</label>
+      <label class="opt" for="deblur">Motion deblur
+        <select id="deblur" title="Removes smear from movement (pan, moving subject). Leave off for sharp footage: it only adds ringing there."><option value="0" selected>off</option><option value="0.5">light</option><option value="1">strong</option></select></label>
       <label class="opt" for="fps">FPS <input id="fps" type="number" value="30" step="0.01" min="1" title="Detected while the video plays"></label>
       <div class="prog"><div id="status"></div><div class="track"><div id="bar"></div></div></div>
     </div>

@@ -59,6 +59,16 @@ On the 13-clip set the default gains +2.9 dB with 4 frames each side and **+3.3 
 
 Footage: "Kaaba at Night (video) - Sep 28, 2016" by Hamza Khan, CC BY 3.0; "Night in Skopje video 2015 1" by Спасимир, CC BY-SA 3.0 (crops above shared under the same licence), both via Wikimedia Commons. The archive.org clips are used for scoring only; they're not redistributed.
 
+## Motion blur
+Merging frames removes noise, not motion blur: if every frame is smeared, so is their average. Two things do help, both classical:
+
+1. **Sharpest nearby frame** (on by default). Camera shake blurs some frames far more than others, so the reference becomes the sharpest frame within ±2 (at most ~80 ms away), and neighbours are weighted by (sharpness ratio)^20 so blurred ones drop out of the merge. On a synthetic shake set (per-frame random tremor paths up to 14 px, `tools/make_shake.py`) the sharpest frame alone gains **+1.7 dB**. Fourier Burst Accumulation (Delbracio & Sapiro 2015) was tried too (`merge_fba`) and was slightly worse (+1.4).
+2. **Motion deblur** (opt-in: `--deblur`, or the "Motion deblur" control on the page). Blur from a pan or a moving subject is the same in every frame, so the frames can't undo it. Instead the pipeline deconvolves along the measured motion: per 64×64 tile, a line kernel from the median optical-flow velocity times the shutter fraction, then Wiener deconvolution with a gradient prior. Only tiles with large, coherent motion are touched. On a continuous motion-blur set (each sharp frame integrated along its true motion over a full-frame shutter, `tools/make_motion2.py`): **+1.4 to +2.4 dB on panning clips**, +0.7 on average, small or chaotic motion left alone. It's off by default because on sharp footage that moves (fast shutter) it only adds ringing (−1 dB at full strength). The shutter fraction isn't in the file, so "strong" assumes a full-frame shutter (typical at night) and "light" half.
+
+![motion deblur: paused / deblurred / original](docs/motion_deblur.png)
+
+What can't be done without inventing detail: fine texture inside a long smear, where the blur has zeroed those frequencies in every frame.
+
 ## Takeaways for the product
 - The honest pitch is **"clean, noise-free screenshot from your own videos"** (low light, indoor, older or action cameras, high-bitrate camera files), not "enhance a blurry Netflix/YouTube frame". On already-compressed web video there's almost nothing to recover without inventing detail, which is what AI upscalers do.
 - Modern cameras already denoise in-camera, so measured noise in real clips is small (0.1–2/255), yet merging still gains about 3 dB: what's left is low-frequency and codec noise that only other frames can average out.
@@ -96,4 +106,4 @@ PYTHONPATH=. .venv/Scripts/python tools/make_lowlight.py --ev 3 --full-well 300 
 ## Next
 - More real low-light phone clips, especially recent iPhone/Pixel night video.
 - Speed: WebGPU for flow and merge; WebCodecs for frame-exact decode on Safari.
-- A strength slider, and a "pick the sharpest nearby frame" option for motion-blurred pauses.
+- Blind shutter-fraction estimate for motion deblur, so it could be on by default.
