@@ -4,9 +4,10 @@
 // float planes) and become float here, so the page itself stays light.
 //  {job:'noise', ref, nbs}                     -> {sigma, sRef}
 //  {job:'align', ref, nb, sigma, dist, sRef}   -> {p: [R,G,B] u8 planes, w: u8 weights, fw}
-//  {job:'merge', refP, items, w, h, sigma}     -> {p} float plane (one colour channel)
-//  {job:'finish', img, y0, y1}                 -> {c} bilateral on rows y0..y1 of img
-import { luma, temporalNoise, alignOne, mergeChannel, sharpnessOf, bilateral } from "./sharp.js";
+//  {job:'merge', refP, items, w, h, sigma}     -> {p} float plane (robust mean, one channel)
+//  {job:'noisemap', ref, nbs:[{p,w}]}          -> {sig} per-pixel noise (brightness-dependent)
+//  {job:'finish', img, sig, y0, y1}            -> {c} adaptive bilateral on rows y0..y1 of img
+import { luma, temporalNoise, alignOne, meanChannel, noiseMap, sharpnessOf, bilateralAdaptive } from "./sharp.js";
 
 function toF({ w, h, d }) {
   const n = w * h, c = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
@@ -27,9 +28,13 @@ export function handle(m) {
   }
   if (m.job === "merge") {
     const items = m.items.map((a) => ({ p: fromU8(a.p), w: fromU8(a.w), fw: a.fw }));
-    return { p: mergeChannel(fromU8(m.refP), items, m.w, m.h, m.sigma) };
+    return { p: meanChannel(fromU8(m.refP), items) };
   }
-  if (m.job === "finish") return { c: bilateral(m.img, m.y0, m.y1) };
+  if (m.job === "noisemap") {
+    const ref = toF(m.ref), lum = (p3) => luma({ w: ref.w, h: ref.h, c: p3.map(fromU8) });
+    return { sig: noiseMap(luma(ref), m.nbs.map((n) => ({ Y: lum(n.p), w: fromU8(n.w) })), ref.w, ref.h) };
+  }
+  if (m.job === "finish") return { c: bilateralAdaptive(m.img, m.sig, m.y0, m.y1) };
   throw new Error("unknown job " + m.job);
 }
 
