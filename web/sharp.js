@@ -200,24 +200,83 @@ function median(arr) {
 }
 
 // noise averaging can remove: reference vs aligned nearest neighbours, flat areas
-export function temporalNoise(Y0, Ys, w, h) {
+// gradient magnitude (Sobel/8, lightly blurred), used to tell noise from misalignment
+function gradMag(Y, w, h) {
   const g = new Float32Array(w * h);
   for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
     const i = y * w + x;
-    g[i] = Math.hypot(Y0[i + 1] - Y0[i - 1], Y0[i + w] - Y0[i - w]);
+    const gx = (Y[i - w + 1] + 2 * Y[i + 1] + Y[i + w + 1] - Y[i - w - 1] - 2 * Y[i - 1] - Y[i + w - 1]) / 8;
+    const gy = (Y[i + w - 1] + 2 * Y[i + w] + Y[i + w + 1] - Y[i - w - 1] - 2 * Y[i - w] - Y[i - w + 1]) / 8;
+    g[i] = Math.hypot(gx, gy);
   }
-  const gb = blur(g, w, h, 2), thr = median(gb.filter((_, i) => i % 7 === 0));
-  const est = [];
+  return blur(g, w, h, 1.0);
+}
+
+// noise std from a frame difference that also holds misalignment error: fit
+// median|d|^2 = a + b*g^2 over gradient bins and take a (zero-gradient value)
+function noiseFromDiff(d, g, step = 3, nb = 12) {
+  const n = Math.floor(d.length / step), dd = new Float32Array(n), gg = new Float32Array(n);
+  for (let i = 0, k = 0; k < n; i += step, k++) { dd[k] = Math.abs(d[i]); gg[k] = g[i]; }
+  const order = Array.from(gg.keys()).sort((a, b) => gg[a] - gg[b]).slice(0, Math.floor(0.6 * n));
+  const per = Math.floor(order.length / nb), xs = [], ys = [];
+  for (let b = 0; b < nb; b++) {
+    const idx = order.slice(b * per, (b + 1) * per);
+    if (idx.length < 200) continue;
+    const gm = median(idx.map((i) => gg[i])), dm = 1.4826 * median(idx.map((i) => dd[i]));
+    xs.push(gm * gm); ys.push(dm * dm);
+  }
+  if (xs.length < 3) return null;
+  const mx = xs.reduce((a, b) => a + b) / xs.length, my = ys.reduce((a, b) => a + b) / ys.length;
+  let sxy = 0, sxx = 0; xs.forEach((x, i) => { sxy += (x - mx) * (ys[i] - my); sxx += (x - mx) ** 2; });
+  const slope = sxx > 0 ? sxy / sxx : 0, a0 = slope > 0 ? Math.max(0, my - slope * mx) : Math.min(...ys);
+  return Math.sqrt(a0 / 2);
+}
+
+// noise averaging can remove: reference vs aligned nearest neighbours, with
+// gradient-driven misalignment separated out (as sharpvid.temporal_noise_sigma)
+export function temporalNoise(Y0, Ys, w, h) {
+  const g = gradMag(Y0, w, h), est = [];
   for (const Y of Ys) {
     const [fx, fy] = flowHalf(Y0, Y, w, h, 1.0);
     const wy = warp(Y, w, h, fx, fy);
     const d = new Float32Array(w * h);
     for (let i = 0; i < d.length; i++) d[i] = Y0[i] - wy[i];
-    const db = blur(d, w, h, 3), vals = [];
-    for (let i = 0; i < d.length; i += 3) if (gb[i] < thr) vals.push(Math.abs(d[i] - db[i]));
-    est.push(1.4826 * median(vals) / Math.SQRT2);
+    const db = blur(d, w, h, 3);
+    for (let i = 0; i < d.length; i++) d[i] -= db[i];
+    const e = noiseFromDiff(d, g);
+    if (e !== null) est.push(e);
   }
   return est.length ? median(est) + 1e-5 : 0.004;
+}
+
+// signal-dependent noise map (as sharpvid.noise_map): sigma per brightness bin,
+// from the reference minus its aligned nearest neighbours in flat, well-aligned areas
+export function noiseMap(Yref, nbs, w, h, bins = 10) {
+  // nbs: [{Y: aligned luma, w: weights 0..1}] (nearest two)
+  const yb = blur(Yref, w, h, 2), g = gradMag(Yref, w, h);
+  const thr = median(g.filter((_, i) => i % 5 === 0).map((x) => x)) * 1.0;   // ~50th pct
+  const ds = nbs.map((n) => { const d = new Float32Array(w * h); for (let i = 0; i < d.length; i++) d[i] = Yref[i] - n.Y[i]; const b = blur(d, w, h, 3); for (let i = 0; i < d.length; i++) d[i] -= b[i]; return d; });
+  const lv = [], sg = [];
+  for (let b = 0; b < bins; b++) {
+    const lo = b / bins, hi = (b + 1) / bins, vals = [], ys = [];
+    for (let i = 0; i < yb.length; i += 2) {
+      if (yb[i] < lo || yb[i] >= hi || g[i] >= thr) continue;
+      if (nbs.some((n) => n.w[i] < 0.5)) continue;
+      ys.push(yb[i]); ds.forEach((d) => vals.push(Math.abs(d[i])));
+    }
+    if (ys.length < 200) continue;
+    lv.push(median(ys)); sg.push(1.4826 * median(vals) / Math.SQRT2);
+  }
+  const map = new Float32Array(w * h);
+  if (!lv.length) { map.fill(0.002); return map; }
+  const sm = sg.map((v, i) => sg.length >= 3 ? 0.25 * sg[Math.max(0, i - 1)] + 0.5 * v + 0.25 * sg[Math.min(sg.length - 1, i + 1)] : v);
+  for (let i = 0; i < map.length; i++) {
+    const v = yb[i];
+    let k = 0; while (k < lv.length - 1 && lv[k + 1] < v) k++;
+    const s = v <= lv[0] ? sm[0] : v >= lv[lv.length - 1] ? sm[sm.length - 1] : sm[k] + (sm[k + 1] - sm[k]) * (v - lv[k]) / (lv[k + 1] - lv[k]);
+    map[i] = s + 1e-5;
+  }
+  return map;
 }
 
 const ROBUST_FLOOR = 0.008, CLEAN_SIGMA = 0;   // full-res flow when sigma below this: off (+0.03 dB for 40% more time)
@@ -394,7 +453,7 @@ export function wienerChannel(refP, als, w, h, c) {
 // ------------------------------------------------------------ whole pipeline
 
 // frames: array of images, ri: reference index. onProgress(fraction, label).
-export function enhance(frames, ri, { maskPow = 0.3, onProgress = () => {} } = {}) {
+export function enhance(frames, ri, { onProgress = () => {} } = {}) {
   const ref = frames[ri], { w, h } = ref, Yref = luma(ref);
   onProgress(0, "noise");
   const nbIdx = [ri - 1, ri + 1].filter((j) => j >= 0 && j < frames.length);
@@ -404,21 +463,14 @@ export function enhance(frames, ri, { maskPow = 0.3, onProgress = () => {} } = {
   frames.forEach((f, i) => {
     if (i === ri) return;
     onProgress(als.length / frames.length, `align ${als.length + 1}/${frames.length - 1}`);
-    als.push(alignOne(ref, Yref, f, sigma, i - ri, sRef));
+    als.push({ ...alignOne(ref, Yref, f, sigma, i - ri, sRef), dist: Math.abs(i - ri) });
   });
-  const c = Math.min(32, Math.max(2, (4 * sigma) / 0.004));
-  const out = { w, h, c: [] };
-  for (let ch = 0; ch < 3; ch++) {
-    onProgress(0.7 + 0.1 * ch, `merge ${"RGB"[ch]}`);
-    const list = als.map((a) => {
-      const p = new Float32Array(w * h), A = a.aligned.c[ch], Rf = ref.c[ch];
-      for (let i = 0; i < p.length; i++) { const m = Math.min(1, Math.max(0, a.w[i])) ** maskPow; p[i] = m * A[i] + (1 - m) * Rf[i]; }
-      return { p, fw: a.fw };
-    });
-    out.c.push(wienerChannel(ref.c[ch], list, w, h, c));
-  }
+  const near = [...als].sort((a, b) => a.dist - b.dist).slice(0, 2).map((a) => ({ Y: luma(a.aligned), w: a.w }));
+  const sig = noiseMap(Yref, near, w, h);
+  onProgress(0.8, "merge");
+  const merged = { w, h, c: [0, 1, 2].map((ch) => meanChannel(ref.c[ch], als.map((a) => ({ p: a.aligned.c[ch], w: a.w, fw: a.fw })))) };
   onProgress(0.95, "finish");
-  const fin = bilateral(out);
+  const fin = bilateralAdaptive(merged, sig);
   onProgress(1, "done");
   return { img: { w, h, c: fin }, sigma };
 }
@@ -434,6 +486,15 @@ export function mergeParts(ref, als, sigma, maskPow = 0.3) { // used by the para
 
 export function sharpnessOf(img) { return sharpness(luma(img), img.w, img.h); }
 
+// robust weighted mean of one channel (what real footage scored best with):
+// out = (ref + sum fw*w*aligned) / (1 + sum fw*w)
+export function meanChannel(refP, items) {
+  const n = refP.length, num = Float32Array.from(refP), den = new Float32Array(n).fill(1);
+  for (const a of items) for (let i = 0; i < n; i++) { const wt = a.fw * a.w[i]; num[i] += wt * a.p[i]; den[i] += wt; }
+  for (let i = 0; i < n; i++) num[i] /= den[i];
+  return num;
+}
+
 // one channel of the merge, for running channels in parallel workers.
 // items: [{p: aligned plane, w: pixel weights, fw}]
 export function mergeChannel(refP, items, w, h, sigma, maskPow = 0.3) {
@@ -443,6 +504,33 @@ export function mergeChannel(refP, items, w, h, sigma, maskPow = 0.3) {
     for (let i = 0; i < p.length; i++) { const m = Math.min(1, Math.max(0, a.w[i])) ** maskPow; p[i] = m * a.p[i] + (1 - m) * refP[i]; }
     return { p, fw: a.fw };
   }), w, h, c);
+}
+
+// Adaptive bilateral (as sharpvid.adaptive_bilateral): colour sigma per pixel =
+// clamp(k * local noise, lo, hi) in 1/255. sig: noise map rows matching img.
+export const FINISH = { k: 8, lo: 8, hi: 40 };
+export function bilateralAdaptive(img, sig, y0 = 0, y1 = img.h, ss = 3, r = 4) {
+  const { w, h, c } = img, [R, G, B] = c, n = (y1 - y0) * w;
+  const out = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
+  const sw = [];
+  for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) if (i * i + j * j <= r * r) sw.push([i, j, Math.exp(-(i * i + j * j) / (2 * ss * ss))]);
+  const LUTN = 2048, TMAX = 4, lut = new Float32Array(LUTN + 1);          // exp(-t^2/2), t = d / sc
+  for (let i = 0; i <= LUTN; i++) { const t = (i / LUTN) * TMAX; lut[i] = Math.exp(-t * t / 2); }
+  for (let y = y0; y < y1; y++) for (let x = 0; x < w; x++) {
+    const p = y * w + x, r0 = R[p], g0 = G[p], b0 = B[p];
+    const sc = Math.min(FINISH.hi, Math.max(FINISH.lo, FINISH.k * sig[p] * 255)) / 255, lk = LUTN / (TMAX * sc);
+    let sr = 0, sg = 0, sb = 0, sn = 0;
+    for (const [i, j, ws] of sw) {
+      const yy = Math.min(h - 1, Math.max(0, y + j)), xx = Math.min(w - 1, Math.max(0, x + i)), q = yy * w + xx;
+      const d = Math.abs(R[q] - r0) + Math.abs(G[q] - g0) + Math.abs(B[q] - b0), li = (d * lk) | 0;
+      if (li >= LUTN) continue;
+      const wt = ws * lut[li];
+      sr += wt * R[q]; sg += wt * G[q]; sb += wt * B[q]; sn += wt;
+    }
+    const o = (y - y0) * w + x;
+    out[0][o] = sr / sn; out[1][o] = sg / sn; out[2][o] = sb / sn;
+  }
+  return out;
 }
 
 // Final light bilateral pass (same as sharpvid.py: 9 px window, sigma_s 3,

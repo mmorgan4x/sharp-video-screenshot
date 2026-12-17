@@ -108,25 +108,54 @@ def noise_sigma(y: np.ndarray, block: int = 16, pct: float = 20) -> float:
     return float(np.sqrt(np.pi / 2) / 6 * np.percentile(m, pct)) + 1e-5
 
 
+def _noise_from_diff(d, g, mask=None, nb=12):
+    """Noise std from a frame difference d (two frames' noise) that also holds
+    misalignment error. Misalignment grows with the image gradient g, noise does
+    not: model median|d|^2 = a + b*g^2 over gradient bins and take a (the value
+    at zero gradient). Robust to fine texture, unlike a plain flat-area median."""
+    if mask is not None:
+        d, g = d[mask], g[mask]
+    else:
+        d, g = d.ravel(), g.ravel()
+    if d.size < 2000:
+        return None
+    sub = slice(None, None, max(1, d.size // 400000))
+    d, g = np.abs(d[sub]), g[sub]
+    qs = np.quantile(g, np.linspace(0, 0.6, nb + 1))
+    xs, ys = [], []
+    for i in range(nb):
+        m = (g >= qs[i]) & (g <= qs[i + 1])
+        if m.sum() > 200:
+            xs.append(float(np.median(g[m])) ** 2); ys.append((1.4826 * float(np.median(d[m]))) ** 2)
+    if len(xs) < 3:
+        return None
+    A = np.vstack([np.ones(len(xs)), xs]).T
+    coef, *_ = np.linalg.lstsq(A, np.array(ys), rcond=None)
+    a0 = max(coef[0], 0.0) if coef[1] > 0 else min(ys)
+    return float(np.sqrt(max(a0, 0.0) / 2))
+
+
 def temporal_noise_sigma(frames, ref_i) -> float:
     """Noise that averaging can remove: align the nearest neighbours (half-res,
     blurred flow, robust to noise) and measure how much the reference differs
-    from them in flat areas. Codec-copied noise is the same in every frame and
-    is (rightly) not counted. Falls back to the spatial estimate for one frame."""
+    from them, separating noise from gradient-driven misalignment. Codec-copied
+    noise is the same in every frame and is (rightly) not counted."""
     ry = luma(frames[ref_i])
     nbs = [j for j in (ref_i - 1, ref_i + 1) if 0 <= j < len(frames)]
     if not nbs:
         return noise_sigma(ry)
     b = lambda a: cv2.GaussianBlur(a, (0, 0), 1.0)
-    g = cv2.GaussianBlur(np.hypot(cv2.Sobel(ry, cv2.CV_32F, 1, 0), cv2.Sobel(ry, cv2.CV_32F, 0, 1)), (0, 0), 2)
-    flat = g < np.percentile(g, 50)
+    g = np.hypot(cv2.Sobel(ry, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(ry, cv2.CV_32F, 0, 1, ksize=3)) / 8
+    g = cv2.GaussianBlur(g, (0, 0), 1.0)
     est = []
     for j in nbs:
         y = luma(frames[j])
         d = ry - warp(y, flow(b(ry), b(y), 1))
         d = d - cv2.GaussianBlur(d, (0, 0), 3)          # drop slow misalignment / lighting
-        est.append(1.4826 * np.median(np.abs(d[flat])) / np.sqrt(2))
-    return float(np.median(est)) + 1e-5
+        e = _noise_from_diff(d, g)
+        if e is not None:
+            est.append(e)
+    return float(np.median(est)) + 1e-5 if est else noise_sigma(ry)
 
 
 def noise_map(stack, ref_i_img, bins=10):
@@ -405,7 +434,7 @@ def unsharp(img: np.ndarray, amount: float, radius: float = 1.0) -> np.ndarray:
 BIL_K = 8.0   # adaptive bilateral: colour sigma = max(floor, BIL_K * local input noise)
 
 
-def adaptive_bilateral(img, sigmap, k=None, lo=12.0, hi=40.0):
+def adaptive_bilateral(img, sigmap, k=None, lo=8.0, hi=40.0):
     """Bilateral whose colour sigma follows the local noise level: strong in
     noisy shadows, gentle where the noise is low (keeps faint detail). Runs
     cv2.bilateralFilter at a few fixed strengths and blends per pixel."""
@@ -432,10 +461,12 @@ def spatial_denoise(img, strength, method="bilateral"):
     return cv2.bilateralFilter(img.astype(np.float32), 9, strength / 255.0, 3)
 
 
-def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener", denoise=20.0, denoise_method="adaptive"):
+def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="mean", denoise=20.0, denoise_method="adaptive"):
     stack, sig = align_stack(frames, ref_i, backward=scale > 1)
     sigmap = noise_map(stack, frames[ref_i])[0] if denoise_method == "adaptive" else None
     if scale == 1:
+        # robust weighted mean: on real footage (tools/real_score.py) it beat the
+        # Wiener merge by ~1 dB; Wiener stays available for comparison
         out = merge_wiener(stack, sigma=sig, sigmap=sigmap) if method == "wiener" else merge_1x(stack)
         if denoise_method == "adaptive" and sigmap is not None:
             out = adaptive_bilateral(out, sigmap) if denoise > 0 else out

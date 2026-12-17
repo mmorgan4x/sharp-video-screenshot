@@ -169,11 +169,14 @@ async function capture() {
       })));
     status("Merging…");
     const list = als.filter(Boolean);
+    const nearest = als.map((a, i) => a && { a, d: Math.abs(i - ri) }).filter(Boolean).sort((x, y) => x.d - y.d).slice(0, 2);
+    const noiseJob = run({ job: "noisemap", ref, nbs: nearest.map(({ a }) => ({ p: a.p, w: a.w })) });
     const refPlane = (ch) => { const p = new Uint8ClampedArray(w * h); for (let i = 0; i < p.length; i++) p[i] = ref.d[4 * i + ch]; return p; };
     const chans = await Promise.all([0, 1, 2].map((ch) => run({
       job: "merge", refP: refPlane(ch), w, h, sigma,
       items: list.map((a) => ({ p: a.p[ch], w: a.w, fw: a.fw })),
     })));
+    const { sig } = await noiseJob;
     list.length = 0; als.length = 0;
     status("Finishing…"); progress(0.92);
     // each band gets only its rows plus a 4-row margin (the bilateral radius)
@@ -181,7 +184,7 @@ async function capture() {
     const parts = await Promise.all(Array.from({ length: bands }, (_, b) => {
       const y0 = b * step, y1 = Math.min(h, y0 + step), top = Math.max(0, y0 - M), bot = Math.min(h, y1 + M);
       const img = { w, h: bot - top, c: merged.map((p) => p.slice(top * w, bot * w)) };
-      return run({ job: "finish", img, y0: y0 - top, y1: y1 - top });
+      return run({ job: "finish", img, sig: sig.slice(top * w, bot * w), y0: y0 - top, y1: y1 - top });
     }));
     const fin = [0, 1, 2].map((ch) => { const p = new Float32Array(w * h); parts.forEach((pt, b) => p.set(pt.c[ch], b * step * w)); return p; });
     progress(1);
