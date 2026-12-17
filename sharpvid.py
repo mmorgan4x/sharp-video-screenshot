@@ -62,6 +62,7 @@ _DIS = {}
 ROBUST_FLOOR = 0.012  # min noise level for the colour-mismatch test (codec artefacts)
 CLEAN_SIGMA = 0.012   # below this noise level: full-res flow with a light (CLEAN_PRE) blur
 CLEAN_PRE = 0.7
+SHARP_Q = 2.0         # neighbour weight *= (its sharpness / reference sharpness)^SHARP_Q
 INTERP = cv2.INTER_LANCZOS4   # sharpest resampling for warping images
 
 
@@ -251,7 +252,7 @@ def align_stack(frames, ref_i, sharp_weight=True, backward=True):
         fw = 1.0
         if sharp_weight:
             s = sharpness(cv2.GaussianBlur(y, (0, 0), 1.0))
-            fw = float(np.clip(s / (s_ref + 1e-9), 0.25, 1.0)) ** 2
+            fw = float(np.clip(s / (s_ref + 1e-9), 0.0, 1.0)) ** SHARP_Q
         # temporal distance falloff: far frames are more likely to be wrong
         fw *= 1.0 / (1.0 + 0.05 * abs(i - ref_i))
         out.append(dict(i=i, dist=abs(i - ref_i), img=f, aligned=al, w=w * fw, f_nr=f_nr, f_rn=f_rn, w_nb=w_nb * fw, fw=fw))
@@ -339,6 +340,66 @@ def merge_wiener(stack, T=16, c=None, noise=None, sigma=None, mask_pow=0.3, sigm
             y0, x0 = ty * S, tx * S
             O[y0:y0 + v.shape[0], x0:x0 + v.shape[1]] += v
     return O[S:S + h, S:S + w].astype(np.float32)
+
+
+def merge_fba(stack, T=32, p=11.0, mask_pow=0.3, smooth=1.0):
+    """Fourier Burst Accumulation (Delbracio & Sapiro, CVPR 2015) on aligned frames.
+
+    Camera shake blurs each frame in a different direction, so every spatial
+    frequency survives in some frame. Per tile and per frequency, weight each
+    frame by |F_k|^p / sum_j |F_j|^p: the frame that kept that frequency (was
+    sharp in that direction) wins, blurred frames contribute little. p -> 0 is
+    a plain average (denoise), p -> inf picks the max. Local tiles handle blur
+    that varies across the image. Misaligned pixels fall back to the reference."""
+    ref = next(s["aligned"] for s in stack if s["fw"] == 1.0 and s["w"].min() == 1.0)
+    h, w, C = ref.shape
+    S = T // 2
+    pad = ((S, S + (-h) % S), (S, S + (-w) % S), (0, 0))
+    imgs = []
+    for s in stack:
+        if s["aligned"] is ref:
+            imgs.append(np.pad(ref, pad, mode="reflect")); continue
+        m = np.clip(s["w"] / max(s["fw"], 1e-6), 0, 1)[..., None] ** mask_pow
+        imgs.append(np.pad(m * s["aligned"] + (1 - m) * ref, pad, mode="reflect"))
+    F = [np.fft.fft2(_tiles(im, T, S), axes=(2, 3)) for im in imgs]           # (ny, nx, T, T, C)
+    num = np.zeros_like(F[0]); den = np.zeros(F[0].shape[:4])
+    mags = []
+    for Fk in F:
+        mag = np.abs(Fk).mean(axis=4)                                          # luma-ish magnitude
+        if smooth > 0:
+            # smooth the magnitude over frequency (paper: Gaussian); FFT layout is
+            # circular so wrap-pad before blurring
+            ny, nx = mag.shape[:2]
+            mm = mag.reshape(ny * nx, T, T)
+            mm = np.stack([cv2.GaussianBlur(np.pad(t, 2, mode="wrap").astype(np.float32), (0, 0), smooth)[2:-2, 2:-2] for t in mm])
+            mag = mm.reshape(ny, nx, T, T)
+        mags.append(mag)
+    mmax = np.maximum(np.max(mags, axis=0), 1e-12)                             # normalise: no overflow at high p
+    for Fk, mag in zip(F, mags):
+        wgt = (mag / mmax) ** p
+        num += wgt[..., None] * Fk; den += wgt
+    out_t = np.real(np.fft.ifft2(num / den[..., None], axes=(2, 3)))
+    win1 = 0.5 - 0.5 * np.cos(2 * np.pi * (np.arange(T) + 0.5) / T)
+    out_t = out_t * (win1[:, None] * win1[None, :])[None, None, :, :, None]
+    O = np.zeros_like(imgs[0])
+    for ty in range(2):
+        for tx in range(2):
+            blk = out_t[ty::2, tx::2]
+            by, bx = blk.shape[:2]
+            v = blk.transpose(0, 2, 1, 3, 4).reshape(by * T, bx * T, C)
+            O[ty * S:ty * S + v.shape[0], tx * S:tx * S + v.shape[1]] += v
+    return O[S:S + h, S:S + w].astype(np.float32)
+
+
+def sharpest_index(frames, center, radius=2):
+    """Index of the sharpest frame within center +- radius (Laplacian energy on
+    a lightly blurred luma, so noise does not count as sharpness)."""
+    best, bi = -1.0, center
+    for i in range(max(0, center - radius), min(len(frames), center + radius + 1)):
+        v = sharpness(cv2.GaussianBlur(luma(frames[i]), (0, 0), 1.0))
+        if v > best:
+            best, bi = v, i
+    return bi
 
 
 def merge_2x(stack, ref_img, scale=2, sigma_k=0.55) -> np.ndarray:
@@ -498,6 +559,7 @@ def main(argv=None):
     ap.add_argument("--denoise", type=float, default=20.0, help="final bilateral colour sigma in 1/255 (0 = off)")
     ap.add_argument("-o", "--out", default="sharp.png")
     ap.add_argument("--raw", help="also save the plain paused frame here")
+    ap.add_argument("--no-lucky", action="store_true", help="keep the paused frame as reference instead of the sharpest frame within +-2")
     a = ap.parse_args(argv)
     if a.frame is None:
         if a.at is None:
@@ -505,12 +567,17 @@ def main(argv=None):
         cap = cv2.VideoCapture(a.video); fps = cap.get(cv2.CAP_PROP_FPS) or 30.0; cap.release()
         a.frame = int(round(a.at * fps))
     frames, ri = read_frames(a.video, a.frame, a.radius)
+    paused_i = ri
+    if not a.no_lucky:
+        ri = sharpest_index(frames, ri, 2)
+        if ri != paused_i:
+            print(f"using the sharpest nearby frame: {ri - paused_i:+d}")
     out, _ = enhance(frames, ri, a.scale, a.sharpen, denoise=a.denoise)
     cv2.imwrite(a.out, to_u8(out))
     if a.raw:
-        cv2.imwrite(a.raw, to_u8(frames[ri]))
+        cv2.imwrite(a.raw, to_u8(frames[paused_i]))
     if a.compare:
-        raw = frames[ri]
+        raw = frames[paused_i]
         if raw.shape != out.shape:
             raw = cv2.resize(raw, (out.shape[1], out.shape[0]), interpolation=cv2.INTER_LANCZOS4)
         cv2.imwrite(a.compare, to_u8(np.hstack([raw, out])))

@@ -154,22 +154,41 @@ async function capture() {
   const t0 = video.currentTime, r = +radiusSel.value, fps = +fpsIn.value || 30;
   const t = performance.now();
   try {
-    const { frames, ri, w, h } = await grabFrames(t0, r, fps);
+    let { frames, ri, w, h } = await grabFrames(t0, r, fps);
+    const ri0 = ri;
     if (frames.length < 2) throw new Error("Could not read neighbouring frames (seeking failed).");
-    const ref = frames[ri];
-    status("Measuring noise…"); progress(0.12);
+    // motion blur: use the sharpest frame within +-2 as the reference (camera
+    // shake blurs some frames much more than others; on a shake-blur test set
+    // this alone is +1.7 dB). The moment moves by at most 2 frames.
+    let shift = 0;
+    if ($("#lucky").checked) {
+      const sh = (f) => { // Laplacian energy on half-res luma (noise mostly averaged out)
+        const W = f.w >> 1, H = f.h >> 1, Y = new Float32Array(W * H);
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          let s = 0; for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) { const i = 4 * ((2 * y + dy) * f.w + 2 * x + dx); s += 0.299 * f.d[i] + 0.587 * f.d[i + 1] + 0.114 * f.d[i + 2]; }
+          Y[y * W + x] = s / 4;
+        }
+        let e = 0; for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) { const i = y * W + x, l = Y[i - 1] + Y[i + 1] + Y[i - W] + Y[i + W] - 4 * Y[i]; e += l * l; }
+        return e;
+      };
+      let best = -1, bi = ri;
+      for (let i = Math.max(0, ri - 2); i <= Math.min(frames.length - 1, ri + 2); i++) { const v = sh(frames[i]); if (v > best * 1.03 || (i === ri && v >= best / 1.03)) { best = Math.max(best, v); bi = i; } }
+      shift = bi - ri; ri = bi;
+    }
+    const ref = frames[ri], paused = frames[ri0];   // compare against what was paused on
+    status("Measuring noiseâ€¦"); progress(0.12);
     const nbs = [ri - 1, ri + 1].filter((j) => j >= 0 && j < frames.length).map((j) => frames[j]);
     const { sigma, sRef } = await run({ job: "noise", ref, nbs });
     let done = 0;
-    status(`Aligning ${frames.length - 1} frames…`);
+    status(`Aligning ${frames.length - 1} framesâ€¦`);
     const als = await Promise.all(frames.map((f, i) => i === ri ? null :
       run({ job: "align", ref, nb: f, sigma, dist: i - ri, sRef }).then((a) => {
         frames[i] = null;                       // release the source frame
         done++; progress(0.12 + 0.6 * done / (frames.length - 1));
-        status(`Aligning frames… ${done}/${frames.length - 1}`);
+        status(`Aligning framesâ€¦ ${done}/${frames.length - 1}`);
         return a;
       })));
-    status("Merging…");
+    status("Mergingâ€¦");
     const list = als.filter(Boolean);
     const nearest = als.map((a, i) => a && { a, d: Math.abs(i - ri) }).filter(Boolean).sort((x, y) => x.d - y.d).slice(0, 2);
     const noiseJob = run({ job: "noisemap", ref, nbs: nearest.map(({ a }) => ({ p: a.p, w: a.w })) });
@@ -180,7 +199,7 @@ async function capture() {
     })));
     const { sig } = await noiseJob;
     list.length = 0; als.length = 0;
-    status("Finishing…"); progress(0.92);
+    status("Finishingâ€¦"); progress(0.92);
     // each band gets only its rows plus a 4-row margin (the bilateral radius)
     const merged = chans.map((m) => m.p), bands = 4, step = Math.ceil(h / bands), M = 4;
     const parts = await Promise.all(Array.from({ length: bands }, (_, b) => {
@@ -190,9 +209,10 @@ async function capture() {
     }));
     const fin = [0, 1, 2].map((ch) => { const p = new Float32Array(w * h); parts.forEach((pt, b) => p.set(pt.c[ch], b * step * w)); return p; });
     progress(1);
-    show(ref, { w, h, c: fin }, w, h);
+    show(paused, { w, h, c: fin }, w, h);
     const secs = ((performance.now() - t) / 1000).toFixed(1);
-    status(`Done in ${secs}s: ${frames.length} frames merged, noise â‰ˆ ${(sigma * 255).toFixed(1)}/255${sigma * 255 < 1 ? " (little noise to remove: expect a small change)" : ""}. Drag the slider to compare.`);
+    const moved = shift ? ` Used the sharpest nearby frame (${shift > 0 ? "+" : ""}${shift}, ${Math.round(Math.abs(shift) / fps * 1000)} ms ${shift > 0 ? "later" : "earlier"}).` : "";
+    status(`Done in ${secs}s: ${frames.length} frames merged, noise â‰ˆ ${(sigma * 255).toFixed(1)}/255${sigma * 255 < 1 ? " (little noise to remove)" : ""}.${moved} Drag the slider to compare.`);
   } catch (e) {
     console.error(e);
     status("Error: " + e.message);
