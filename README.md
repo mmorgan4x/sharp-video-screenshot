@@ -65,7 +65,7 @@ Footage: "Kaaba at Night (video) - Sep 28, 2016" by Hamza Khan, CC BY 3.0; "Nigh
 - The spatial finish follows the measured noise, so texture survives where noise is low. A strength slider is still worth adding.
 
 ## Browser demo (`web/`)
-Live at **https://mmorgan4x.github.io/sharp-video-screenshot/** (deployed from `web/` by `.github/workflows/pages.yml`). Pause a video, press Capture, compare with a slider, save the PNG. Everything runs locally in the browser; nothing is uploaded.
+Live at **https://mmorgan4x.github.io/sharp-video-screenshot/** (the `gh-pages` branch is `web/`; redeploy with `./deploy_pages.sh`). Pause a video, press Capture, compare with a slider, save the PNG. Everything runs locally in the browser; nothing is uploaded.
 - `web/sharp.js` is a plain-JS port of the same pipeline: pyramidal dense Lucas–Kanade at half resolution **plus a 3-iteration full-res refinement**, which beats OpenCV DIS (at half res) on 3 of 4 test clips by +0.65 to +1.45 dB of alignment PSNR. Then robustness, robust mean, noise map and the adaptive bilateral. It runs in a worker pool, with a main-thread fallback.
 - Memory: frames travel as 8-bit and are released as soon as they're aligned; phones work at 720p with 4 frames each side, desktops at up to 1080p with 6. (A first version used about 1 GB at 1080p and made tabs reload.)
 - Scores: Node `tools/node_eval.mjs` gives +1.80 dB on `nz` and +0.17 on `cq`. In headless Chrome a 720p capture takes about 8 s.
