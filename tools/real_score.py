@@ -20,6 +20,8 @@ CLIPS = (sys.argv[1].split(",") if len(sys.argv) > 1 and sys.argv[1] else
           "data/real/Flickr-4890352557.mov", "data/real/Flickr-6236509891.mov", "data/real/Flickr-4761821418.mov",
           "data/real/Flickr-5268734883.mov"])
 METHODS = os.environ.get("METHODS", "")
+FAR_LO = int(os.environ.get("FAR_LO", "5"))   # pseudo-truth frames: |i - t| in [FAR_LO, FAR_LO + 9]
+R_MAX = int(os.environ.get("R_MAX", "4"))     # widest window a method may use (must be < FAR_LO)
 
 
 def load_all(p, lo, hi):
@@ -28,7 +30,7 @@ def load_all(p, lo, hi):
 
 def pseudo_truth(frames, ri):
     ref = frames[ri]; ry = sv.luma(ref)
-    far = [i for i in range(len(frames)) if 5 <= abs(i - ri) <= 14]
+    far = [i for i in range(len(frames)) if FAR_LO <= abs(i - ri) <= FAR_LO + 9]
     al = []
     for i in far:
         f = frames[i]
@@ -70,12 +72,13 @@ def run(clips=CLIPS, ts_per_clip=2):
         while cap.grab(): n += 1
         cap.release()
         n = min(n, 90)
-        ts = np.linspace(14, n - 15, ts_per_clip).astype(int) if n >= 30 else []
+        span = FAR_LO + 9
+        ts = np.linspace(span, n - span - 1, ts_per_clip).astype(int) if n >= 2 * span + 2 else []
         for t in ts:
-            allf, ri = sv.read_frames(p, int(t), 14)
+            allf, ri = sv.read_frames(p, int(t), FAR_LO + 9)
             gt, ok, nf = pseudo_truth(allf, ri)
-            win = allf[ri - 4: ri + 5]
-            res = methods(win, 4)
+            win = allf[ri - R_MAX: ri + R_MAX + 1]
+            res = methods(win, R_MAX)
             line = f"{os.path.basename(p)[:20]:20s} t{t:3d} mask {ok.mean():4.0%}"
             for k, v in res.items():
                 s = mpsnr(v, gt, ok); tot.setdefault(k, []).append(s); line += f" {k} {s:.2f}"

@@ -60,7 +60,8 @@ def to_u8(img: np.ndarray) -> np.ndarray:
 
 _DIS = {}
 ROBUST_FLOOR = 0.012  # min noise level for the colour-mismatch test (codec artefacts)
-CLEAN_SIGMA = 0.012   # below this noise level use full-res flow, no pre-blur
+CLEAN_SIGMA = 0.012   # below this noise level: full-res flow with a light (CLEAN_PRE) blur
+CLEAN_PRE = 0.7
 INTERP = cv2.INTER_LANCZOS4   # sharpest resampling for warping images
 
 
@@ -227,7 +228,7 @@ def align_stack(frames, ref_i, sharp_weight=True, backward=True):
     # full-res flow with a light blur unless the frames are very noisy (then
     # half-res + stronger blur: noise breaks full-res patch matching)
     clean = sig < CLEAN_SIGMA
-    pre = 0.7 if clean else float(np.clip(0.7 + (sig - 0.004) / 0.01, 0.7, 2.0))
+    pre = CLEAN_PRE if clean else float(np.clip(0.7 + (sig - 0.004) / 0.01, 0.7, 2.0))
     finest = 0 if clean else 1
     out = []
     for i, f in enumerate(frames):
@@ -491,7 +492,7 @@ def main(argv=None):
     ap.add_argument("frame", nargs="?", type=int, help="frame index (or use --at)")
     ap.add_argument("--at", type=float, help="time in seconds instead of a frame index")
     ap.add_argument("--compare", help="also save a side-by-side paused | enhanced image here")
-    ap.add_argument("-r", "--radius", type=int, default=4)
+    ap.add_argument("-r", "--radius", type=int, default=6, help="frames each side (real footage: r2 +2.5, r4 +2.9, r6 +3.3 dB)")
     ap.add_argument("--scale", type=int, default=1, choices=(1, 2))
     ap.add_argument("--sharpen", type=float, default=None)
     ap.add_argument("--denoise", type=float, default=20.0, help="final bilateral colour sigma in 1/255 (0 = off)")
