@@ -129,6 +129,36 @@ def temporal_noise_sigma(frames, ref_i) -> float:
     return float(np.median(est)) + 1e-5
 
 
+def noise_map(stack, ref_i_img, bins=10):
+    """Signal-dependent noise: sigma as a function of brightness (camera noise is
+    Poisson-Gaussian, and sRGB gamma lifts it in the shadows). Measured from the
+    reference minus its aligned nearest neighbours in flat areas, per brightness
+    bin. Returns a per-pixel sigma map (luma units) and the (level, sigma) table."""
+    ry = luma(ref_i_img)
+    yb = cv2.GaussianBlur(ry, (0, 0), 2)
+    g = cv2.GaussianBlur(np.hypot(cv2.Sobel(ry, cv2.CV_32F, 1, 0), cv2.Sobel(ry, cv2.CV_32F, 0, 1)), (0, 0), 2)
+    flat = g < np.percentile(g, 60)
+    near = sorted((s for s in stack if s["aligned"] is not ref_i_img), key=lambda s: s["dist"])[:2]
+    ds = []
+    for s in near:
+        d = ry - luma(s["aligned"])
+        ds.append(d - cv2.GaussianBlur(d, (0, 0), 3))
+    edges = np.linspace(0, 1, bins + 1)
+    lv, sg = [], []
+    for b in range(bins):
+        m = flat & (yb >= edges[b]) & (yb < edges[b + 1]) & np.all([s["w"] > 0.5 * s["fw"] for s in near], axis=0) if near else None
+        if m is None or m.sum() < 400:
+            continue
+        v = np.concatenate([np.abs(d[m]) for d in ds])
+        lv.append(float(np.median(yb[m]))); sg.append(1.4826 * float(np.median(v)) / np.sqrt(2))
+    if not lv:
+        return None, None
+    lv, sg = np.array(lv), np.array(sg)
+    if len(sg) >= 3:   # light smoothing of the curve
+        sg = np.convolve(np.pad(sg, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+    return np.interp(yb, lv, sg).astype(np.float32) + 1e-5, (lv, sg)
+
+
 def robustness(ref: np.ndarray, al: np.ndarray, fbe: np.ndarray, sigma: float,
                k: float = 3.0) -> np.ndarray:
     """Per-pixel weight in [0,1] for an aligned neighbour.
@@ -172,7 +202,7 @@ def align_stack(frames, ref_i, sharp_weight=True, backward=True):
     for i, f in enumerate(frames):
         if i == ref_i:
             h, w = ry.shape
-            out.append(dict(i=i, img=f, aligned=f, w=np.ones((h, w), np.float32),
+            out.append(dict(i=i, dist=0, img=f, aligned=f, w=np.ones((h, w), np.float32),
                             f_nr=np.zeros((h, w, 2), np.float32), f_rn=np.zeros((h, w, 2), np.float32), w_nb=np.ones((h, w), np.float32),
                             fw=1.0))
             continue
@@ -192,7 +222,7 @@ def align_stack(frames, ref_i, sharp_weight=True, backward=True):
             fw = float(np.clip(s / (s_ref + 1e-9), 0.25, 1.0)) ** 2
         # temporal distance falloff: far frames are more likely to be wrong
         fw *= 1.0 / (1.0 + 0.05 * abs(i - ref_i))
-        out.append(dict(i=i, img=f, aligned=al, w=w * fw, f_nr=f_nr, f_rn=f_rn, w_nb=w_nb * fw, fw=fw))
+        out.append(dict(i=i, dist=abs(i - ref_i), img=f, aligned=al, w=w * fw, f_nr=f_nr, f_rn=f_rn, w_nb=w_nb * fw, fw=fw))
     return out, sig
 
 
@@ -213,7 +243,7 @@ def _tiles(img, T, S):
     return np.lib.stride_tricks.as_strided(img, (ny, nx, T, T, c), (S * st[0], S * st[1], st[0], st[1], st[2]))
 
 
-def merge_wiener(stack, T=16, c=None, noise=None, sigma=None, mask_pow=0.3):
+def merge_wiener(stack, T=16, c=None, noise=None, sigma=None, mask_pow=0.3, sigmap=None):
     """HDR+-style temporal merge (Hasinoff et al. 2016) on aligned frames.
 
     Per tile and per frequency: where an aligned frame differs from the
@@ -239,12 +269,19 @@ def merge_wiener(stack, T=16, c=None, noise=None, sigma=None, mask_pow=0.3):
         m = np.clip(s["w"] / max(s["fw"], 1e-6), 0, 1)[..., None] ** mask_pow
         al.append((np.pad(m * s["aligned"] + (1 - m) * ref, pad, mode="reflect"), s["fw"]))
     tA = [(np.fft.rfft2(_tiles(a, T, S), axes=(2, 3)), fw) for a, fw in al]
+    # per-tile noise scale from the signal-dependent noise map (1 if none)
+    if sigmap is not None:
+        st = _tiles(np.pad(sigmap, pad[:2], mode="reflect")[..., None], T, S)[..., 0] ** 2
+        scale = st.mean(axis=(2, 3))
+        scale = (scale / np.median(scale))[:, :, None, None, None]
+    else:
+        scale = 1.0
     # noise power spectrum per frequency bin and channel. Compressed noise is
     # coloured (codecs kill high frequencies), so one number per channel is wrong.
     # Robust: median over tiles of |ref - aligned|^2; the median of an exponential
     # is mean*ln2, and a difference holds the noise of two frames.
     if noise is None:
-        p = [np.median(np.abs(a - tR) ** 2, axis=(0, 1)) / np.log(2) / 2 for a, _ in tA]
+        p = [np.median(np.abs(a - tR) ** 2 / scale, axis=(0, 1)) / np.log(2) / 2 for a, _ in tA]
         noise = np.median(np.stack(p), axis=0) if p else np.zeros(tR.shape[2:])
     noise = np.maximum(noise, 1e-8 * T * T)
     acc = tR.copy()
@@ -252,7 +289,7 @@ def merge_wiener(stack, T=16, c=None, noise=None, sigma=None, mask_pow=0.3):
     for a, fw in tA:
         d = tR - a
         d2 = np.abs(d) ** 2
-        A = d2 / (d2 + c * noise)
+        A = d2 / (d2 + c * noise * scale)
         acc += fw * (a + A * d)
         wsum += fw
     out_t = np.fft.irfft2(acc / wsum, s=(T, T), axes=(2, 3))
@@ -365,6 +402,24 @@ def unsharp(img: np.ndarray, amount: float, radius: float = 1.0) -> np.ndarray:
     return np.clip(img + amount * (img - blur), 0, 1)
 
 
+BIL_K = 8.0   # adaptive bilateral: colour sigma = max(floor, BIL_K * local input noise)
+
+
+def adaptive_bilateral(img, sigmap, k=None, lo=12.0, hi=40.0):
+    """Bilateral whose colour sigma follows the local noise level: strong in
+    noisy shadows, gentle where the noise is low (keeps faint detail). Runs
+    cv2.bilateralFilter at a few fixed strengths and blends per pixel."""
+    k = BIL_K if k is None else k
+    sc = np.clip(k * sigmap * 255, lo, hi)
+    levels = np.geomspace(lo, hi, 6)
+    outs = [cv2.bilateralFilter(img.astype(np.float32), 9, L / 255.0, 3) for L in levels]
+    li = np.clip(np.log(sc / lo) / np.log(hi / lo) * (len(levels) - 1), 0, len(levels) - 1 - 1e-6)
+    i0 = np.floor(li).astype(int); t = (li - i0)[..., None]
+    stk = np.stack(outs)
+    yy, xx = np.indices(sc.shape)
+    return (1 - t) * stk[i0, yy, xx] + t * stk[i0 + 1, yy, xx]
+
+
 def spatial_denoise(img, strength, method="bilateral"):
     """Final light spatial pass: removes the low-frequency blotches left by
     codec-copied noise, which no temporal merge can see.
@@ -377,11 +432,15 @@ def spatial_denoise(img, strength, method="bilateral"):
     return cv2.bilateralFilter(img.astype(np.float32), 9, strength / 255.0, 3)
 
 
-def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener", denoise=20.0, denoise_method="bilateral"):
+def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="wiener", denoise=20.0, denoise_method="adaptive"):
     stack, sig = align_stack(frames, ref_i, backward=scale > 1)
+    sigmap = noise_map(stack, frames[ref_i])[0] if denoise_method == "adaptive" else None
     if scale == 1:
-        out = merge_wiener(stack, sigma=sig) if method == "wiener" else merge_1x(stack)
-        out = spatial_denoise(out, denoise, denoise_method)
+        out = merge_wiener(stack, sigma=sig, sigmap=sigmap) if method == "wiener" else merge_1x(stack)
+        if denoise_method == "adaptive" and sigmap is not None:
+            out = adaptive_bilateral(out, sigmap) if denoise > 0 else out
+        else:
+            out = spatial_denoise(out, denoise, "bilateral" if denoise_method == "adaptive" else denoise_method)
         sharpen = 0.0 if sharpen is None else sharpen
     else:
         base = spatial_denoise(merge_wiener(stack, sigma=sig), denoise, denoise_method)

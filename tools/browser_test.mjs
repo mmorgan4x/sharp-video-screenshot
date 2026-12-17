@@ -1,11 +1,11 @@
 // Headless Chrome test of web/: serves the repo, opens ?test=..., saves PNGs.
 // node tools/browser_test.mjs <video path rel. to repo> <t seconds> <fps> <out prefix>
 import { spawn } from "node:child_process";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, rmSync } from "node:fs";
 const [vid, t, fps, prefix = "out/browser"] = process.argv.slice(2);
 const PORT = 8765, DBG = 9333;
 const srv = spawn("python", ["-m", "http.server", String(PORT), "--bind", "127.0.0.1"], { stdio: "ignore" });
-const prof = process.env.TEMP + "\\sharpvid-chrome-profile";
+const prof = process.env.TEMP + "\\sharpvid-chrome-profile-" + Date.now();   // fresh profile: no cached scripts
 const chrome = spawn("C:/Program Files/Google/Chrome/Application/chrome.exe",
   ["--headless=new", "--disable-gpu", `--user-data-dir=${prof}`, `--remote-debugging-port=${DBG}`, "--autoplay-policy=no-user-gesture-required", "about:blank"], { stdio: "ignore" });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -42,5 +42,5 @@ try {
   exitCode = 0;
   ws.close();
 } catch (e) { console.error(e.message); }
-finally { chrome.kill(); srv.kill(); spawn("taskkill", ["/PID", String(chrome.pid), "/T", "/F"], { stdio: "ignore" }); }
-process.exit(exitCode);
+finally { chrome.kill(); srv.kill(); spawn("taskkill", ["/PID", String(chrome.pid), "/T", "/F"], { stdio: "ignore" }); setTimeout(() => { try { rmSync(prof, { recursive: true, force: true }); } catch {} }, 1500); }
+setTimeout(() => process.exit(exitCode), 2000);

@@ -3,7 +3,10 @@
 const $ = (s) => document.querySelector(s);
 const video = $("#video"), drop = $("#drop"), file = $("#file"), go = $("#go"), statusEl = $("#status"), bar = $("#bar");
 const radiusSel = $("#radius"), fpsIn = $("#fps"), out = $("#out"), cmp = $("#cmp"), slider = $("#slider"), dl = $("#download"), dlRaw = $("#download-raw");
-const MAX_PIXELS = 1920 * 1080;
+// phones and low-memory devices work at 720p: the page must stay well inside
+// the tab's memory budget or the browser kills and reloads it
+const LOW_MEM = (navigator.deviceMemory || 8) <= 4 || /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+const MAX_PIXELS = LOW_MEM ? 1280 * 720 : 1920 * 1080;
 let workers = [], fpsSamples = [];
 
 // --------------------------------------------------------- loading
@@ -71,12 +74,6 @@ function sizeFor(w, h) {
   return [Math.round(w * k) & ~1, Math.round(h * k) & ~1];
 }
 
-function toPlanar(data, w, h) {
-  const n = w * h, c = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
-  for (let i = 0; i < n; i++) { c[0][i] = data[4 * i] / 255; c[1][i] = data[4 * i + 1] / 255; c[2][i] = data[4 * i + 2] / 255; }
-  return { w, h, c };
-}
-
 async function grabFrames(t0, r, fps) {
   const [w, h] = sizeFor(video.videoWidth, video.videoHeight);
   grabCanvas.width = w; grabCanvas.height = h;
@@ -94,7 +91,7 @@ async function grabFrames(t0, r, fps) {
     if (seen.has(key)) continue;
     seen.add(key);
     if (k === 0) ri = frames.length;
-    frames.push(toPlanar(d, w, h));
+    frames.push({ w, h, d: new Uint8ClampedArray(d) });
     status(`Reading framesâ€¦ ${frames.length}`);
     progress(0.1 * (k + r + 1) / (2 * r + 1));
   }
@@ -114,13 +111,10 @@ function pool() {
   return workers;
 }
 let jobId = 0, noWorkers = new URLSearchParams(location.search).has("noworkers"), lib = null;
-// main-thread fallback, for hosts that block workers
+// main-thread fallback, for hosts that block workers (same code as the worker)
 async function runHere(m) {
-  lib = lib || await import("./sharp.js");
-  if (m.job === "noise") return { sigma: lib.temporalNoise(lib.luma(m.ref), m.nbs.map(lib.luma), m.ref.w, m.ref.h), sRef: lib.sharpnessOf(m.ref) };
-  if (m.job === "align") { const r = lib.alignOne(m.ref, lib.luma(m.ref), m.nb, m.sigma, m.dist, m.sRef); return { aligned: r.aligned, w: r.w, fw: r.fw }; }
-  if (m.job === "merge") return { p: lib.mergeChannel(m.refP, m.items, m.w, m.h, m.sigma) };
-  if (m.job === "finish") return { c: lib.bilateral(m.img, m.y0, m.y1) };
+  lib = lib || await import("./worker.js");
+  return lib.handle(m);
 }
 function run(msg, transfer = []) {
   if (noWorkers) return new Promise((r) => setTimeout(r, 0)).then(() => runHere(msg));
@@ -149,7 +143,6 @@ function run(msg, transfer = []) {
     tryStart();
   });
 }
-const clone = (img) => ({ w: img.w, h: img.h, c: img.c.map((p) => p.slice()) });
 
 // --------------------------------------------------------- pipeline
 async function capture() {
@@ -162,26 +155,34 @@ async function capture() {
     const { frames, ri, w, h } = await grabFrames(t0, r, fps);
     if (frames.length < 2) throw new Error("Could not read neighbouring frames (seeking failed).");
     const ref = frames[ri];
-    status("Measuring noiseâ€¦"); progress(0.12);
-    const nbs = [ri - 1, ri + 1].filter((j) => j >= 0 && j < frames.length).map((j) => clone(frames[j]));
-    const { sigma, sRef } = await run({ job: "noise", ref: clone(ref), nbs });
+    status("Measuring noise…"); progress(0.12);
+    const nbs = [ri - 1, ri + 1].filter((j) => j >= 0 && j < frames.length).map((j) => frames[j]);
+    const { sigma, sRef } = await run({ job: "noise", ref, nbs });
     let done = 0;
-    status(`Aligning ${frames.length - 1} framesâ€¦`);
+    status(`Aligning ${frames.length - 1} frames…`);
     const als = await Promise.all(frames.map((f, i) => i === ri ? null :
-      run({ job: "align", ref: clone(ref), nb: f, sigma, dist: i - ri, sRef }).then((a) => {
+      run({ job: "align", ref, nb: f, sigma, dist: i - ri, sRef }).then((a) => {
+        frames[i] = null;                       // release the source frame
         done++; progress(0.12 + 0.6 * done / (frames.length - 1));
-        status(`Aligning framesâ€¦ ${done}/${frames.length - 1}`);
+        status(`Aligning frames… ${done}/${frames.length - 1}`);
         return a;
       })));
-    status("Mergingâ€¦");
+    status("Merging…");
     const list = als.filter(Boolean);
+    const refPlane = (ch) => { const p = new Uint8ClampedArray(w * h); for (let i = 0; i < p.length; i++) p[i] = ref.d[4 * i + ch]; return p; };
     const chans = await Promise.all([0, 1, 2].map((ch) => run({
-      job: "merge", refP: ref.c[ch].slice(), w, h, sigma,
-      items: list.map((a) => ({ p: a.aligned.c[ch], w: a.w, fw: a.fw })),
+      job: "merge", refP: refPlane(ch), w, h, sigma,
+      items: list.map((a) => ({ p: a.p[ch], w: a.w, fw: a.fw })),
     })));
+    list.length = 0; als.length = 0;
     status("Finishing…"); progress(0.92);
-    const merged = { w, h, c: chans.map((m) => m.p) }, bands = 4, step = Math.ceil(h / bands);
-    const parts = await Promise.all(Array.from({ length: bands }, (_, b) => run({ job: "finish", img: merged, y0: b * step, y1: Math.min(h, (b + 1) * step) })));
+    // each band gets only its rows plus a 4-row margin (the bilateral radius)
+    const merged = chans.map((m) => m.p), bands = 4, step = Math.ceil(h / bands), M = 4;
+    const parts = await Promise.all(Array.from({ length: bands }, (_, b) => {
+      const y0 = b * step, y1 = Math.min(h, y0 + step), top = Math.max(0, y0 - M), bot = Math.min(h, y1 + M);
+      const img = { w, h: bot - top, c: merged.map((p) => p.slice(top * w, bot * w)) };
+      return run({ job: "finish", img, y0: y0 - top, y1: y1 - top });
+    }));
     const fin = [0, 1, 2].map((ch) => { const p = new Float32Array(w * h); parts.forEach((pt, b) => p.set(pt.c[ch], b * step * w)); return p; });
     progress(1);
     show(ref, { w, h, c: fin }, w, h);
@@ -211,7 +212,9 @@ function toCanvas(img) {
 }
 let before = null, after = null;
 function show(raw, res, w, h) {
-  before = toCanvas(raw); after = toCanvas(res);
+  before = document.createElement("canvas"); before.width = w; before.height = h;
+  before.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(raw.d), w, h), 0, 0);
+  after = toCanvas(res);
   cmp.width = w; cmp.height = h;
   out.hidden = false;
   draw();
