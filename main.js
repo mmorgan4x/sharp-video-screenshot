@@ -47,6 +47,8 @@ function watchFps() {
   video.requestVideoFrameCallback(cb);
 }
 watchFps();
+// more frames help (real footage: 4 -> 6 frames each side = +0.4 dB); phones keep 4 for memory/time
+radiusSel.value = LOW_MEM ? "4" : "6";
 
 function status(s) { statusEl.textContent = s; }
 function progress(f) { bar.style.width = `${Math.round(f * 100)}%`; }
