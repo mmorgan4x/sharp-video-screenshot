@@ -124,6 +124,39 @@ export function warp(src, w, h, fx, fy, cubic = false) {
 
 // ------------------------------------------------------------ optical flow
 
+// LK iterations at one pyramid level, refining (ux, uy) in place
+function lkLevel(a, b, ww, hh, ux, uy, iters, win, reg, cubic = false, smooth = true) {
+  const n = ww * hh;
+    // gradients of I0 (inverse-compositional style: structure tensor fixed per level)
+    const gx = new Float32Array(n), gy = new Float32Array(n);
+    for (let y = 0, i = 0; y < hh; y++) for (let x = 0; x < ww; x++, i++) {
+      gx[i] = 0.5 * (a[y * ww + Math.min(ww - 1, x + 1)] - a[y * ww + Math.max(0, x - 1)]);
+      gy[i] = 0.5 * (a[Math.min(hh - 1, y + 1) * ww + x] - a[Math.max(0, y - 1) * ww + x]);
+    }
+    const xx = new Float32Array(n), xy = new Float32Array(n), yy = new Float32Array(n);
+    for (let i = 0; i < n; i++) { xx[i] = gx[i] * gx[i]; xy[i] = gx[i] * gy[i]; yy[i] = gy[i] * gy[i]; }
+    const A11 = boxSum(xx, ww, hh, win), A12 = boxSum(xy, ww, hh, win), A22 = boxSum(yy, ww, hh, win);
+    const area = (2 * win + 1) ** 2, eps = reg * area;
+    const bx = new Float32Array(n), by = new Float32Array(n);
+    for (let it = 0; it < iters; it++) {
+      const bw = warp(b, ww, hh, ux, uy, cubic);
+      for (let i = 0; i < n; i++) { const t = bw[i] - a[i]; bx[i] = gx[i] * t; by[i] = gy[i] * t; }
+      const B1 = boxSum(bx, ww, hh, win), B2 = boxSum(by, ww, hh, win);
+      for (let i = 0; i < n; i++) {
+        const a11 = A11[i] + eps, a22 = A22[i] + eps, a12 = A12[i], det = a11 * a22 - a12 * a12;
+        let du = -(a22 * B1[i] - a12 * B2[i]) / det, dv = -(-a12 * B1[i] + a11 * B2[i]) / det;
+        // limit step so bad solves cannot explode
+        const m = Math.hypot(du, dv); if (m > 1) { du /= m; dv /= m; }
+        ux[i] += du; uy[i] += dv;
+      }
+      // light smoothing keeps the field coherent (like DIS densification)
+      if (smooth) {
+        const sx = boxSum(ux, ww, hh, 1), sy = boxSum(uy, ww, hh, 1);
+        for (let i = 0; i < n; i++) { ux[i] = sx[i] / 9; uy[i] = sy[i] / 9; }
+      }
+    }
+}
+
 // Dense pyramidal Lucas-Kanade: returns (fx, fy) with I0(x) ~ I1(x + f(x)).
 // Window = (2*win+1)^2 Gaussian-ish (box of blurred gradients). Flat areas get
 // no update (regularised 2x2 solve), so coarse-level motion propagates into them.
@@ -143,39 +176,14 @@ export function lkFlow(I0, I1, w, h, { minSize = 24, iters = 5, win = 4, reg = 1
       const sx = Math.min(pw - 1, (x + 0.5) / 2 - 0.5), sy = Math.min(ph - 1, (y + 0.5) / 2 - 0.5);
       ux[i] = 2 * bil(fx, pw, ph, sx, sy); uy[i] = 2 * bil(fy, pw, ph, sx, sy);
     }
-    // gradients of I0 (inverse-compositional style: structure tensor fixed per level)
-    const gx = new Float32Array(n), gy = new Float32Array(n);
-    for (let y = 0, i = 0; y < hh; y++) for (let x = 0; x < ww; x++, i++) {
-      gx[i] = 0.5 * (a[y * ww + Math.min(ww - 1, x + 1)] - a[y * ww + Math.max(0, x - 1)]);
-      gy[i] = 0.5 * (a[Math.min(hh - 1, y + 1) * ww + x] - a[Math.max(0, y - 1) * ww + x]);
-    }
-    const xx = new Float32Array(n), xy = new Float32Array(n), yy = new Float32Array(n);
-    for (let i = 0; i < n; i++) { xx[i] = gx[i] * gx[i]; xy[i] = gx[i] * gy[i]; yy[i] = gy[i] * gy[i]; }
-    const A11 = boxSum(xx, ww, hh, win), A12 = boxSum(xy, ww, hh, win), A22 = boxSum(yy, ww, hh, win);
-    const area = (2 * win + 1) ** 2, eps = reg * area;
-    const bx = new Float32Array(n), by = new Float32Array(n);
-    for (let it = 0; it < iters; it++) {
-      const bw = warp(b, ww, hh, ux, uy);
-      for (let i = 0; i < n; i++) { const t = bw[i] - a[i]; bx[i] = gx[i] * t; by[i] = gy[i] * t; }
-      const B1 = boxSum(bx, ww, hh, win), B2 = boxSum(by, ww, hh, win);
-      for (let i = 0; i < n; i++) {
-        const a11 = A11[i] + eps, a22 = A22[i] + eps, a12 = A12[i], det = a11 * a22 - a12 * a12;
-        let du = -(a22 * B1[i] - a12 * B2[i]) / det, dv = -(-a12 * B1[i] + a11 * B2[i]) / det;
-        // limit step so bad solves cannot explode
-        const m = Math.hypot(du, dv); if (m > 1) { du /= m; dv /= m; }
-        ux[i] += du; uy[i] += dv;
-      }
-      // light smoothing keeps the field coherent (like DIS densification)
-      const sx = boxSum(ux, ww, hh, 1), sy = boxSum(uy, ww, hh, 1);
-      for (let i = 0; i < n; i++) { ux[i] = sx[i] / 9; uy[i] = sy[i] / 9; }
-    }
+    lkLevel(a, b, ww, hh, ux, uy, iters, win, reg);
     fx = ux; fy = uy; pw = ww; ph = hh;
   }
   return [fx, fy];
 }
 
 // flow at half resolution (robust to noise and codec blocks), upsampled to full
-export const FLOW_OPTS = {};
+export const FLOW_OPTS = { refine: 3, refineWin: 3, refinePre: 0.7 };   // full-res sub-pixel refinement after the half-res pyramid
 export function flowHalf(I0, I1, w, h, pre = 1.0) {
   const a = down2(blur(I0, w, h, pre), w, h), b = down2(blur(I1, w, h, pre), w, h), W = w >> 1, H = h >> 1;
   const [fx, fy] = lkFlow(a, b, W, H, FLOW_OPTS);
@@ -184,6 +192,9 @@ export function flowHalf(I0, I1, w, h, pre = 1.0) {
     const sx = Math.min(W - 1, (x + 0.5) / 2 - 0.5), sy = Math.min(H - 1, (y + 0.5) / 2 - 0.5);
     ox[i] = 2 * bil(fx, W, H, sx, sy); oy[i] = 2 * bil(fy, W, H, sx, sy);
   }
+  // optional sub-pixel refinement at full resolution (like DIS's finest-level pass)
+  const R = FLOW_OPTS.refine ?? 0;
+  if (R > 0) lkLevel(blur(I0, w, h, FLOW_OPTS.refinePre ?? pre), blur(I1, w, h, FLOW_OPTS.refinePre ?? pre), w, h, ox, oy, R, FLOW_OPTS.refineWin ?? 3, FLOW_OPTS.refineReg ?? 1e-4, FLOW_OPTS.refineCubic ?? false, FLOW_OPTS.refineSmooth ?? true);
   return [ox, oy];
 }
 
@@ -288,11 +299,12 @@ export function noiseMap(Yref, nbs, w, h, bins = 10) {
   return map;
 }
 
-const ROBUST_FLOOR = 0.012, CLEAN_SIGMA = 0;   // full-res flow when sigma below this: off (+0.03 dB for 40% more time)
+export const ROBUST = { k: 3, floor: 0.008 };   // stricter than Python (k4, 0.012): LK flow is weaker than DIS
+const CLEAN_SIGMA = 0;   // full-res flow when sigma below this: off (+0.03 dB for 40% more time)
 
-function robustness(ref, al, w, h, sigma, fw, k = 4) {
+function robustness(ref, al, w, h, sigma, fw, k = ROBUST.k) {
   // compared at half resolution: the test is on low-passed colour anyway (4x cheaper)
-  const s = k * Math.max(sigma, ROBUST_FLOOR), W = w >> 1, H = h >> 1, d2h = new Float32Array(W * H);
+  const s = k * Math.max(sigma, ROBUST.floor), W = w >> 1, H = h >> 1, d2h = new Float32Array(W * H);
   for (let ch = 0; ch < 3; ch++) {
     const a = blur(down2(ref.c[ch], w, h), W, H, 0.75), b = blur(down2(al.c[ch], w, h), W, H, 0.75);
     for (let i = 0; i < d2h.length; i++) { const d = a[i] - b[i]; d2h[i] += d * d; }

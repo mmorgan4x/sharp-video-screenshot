@@ -224,8 +224,10 @@ def align_stack(frames, ref_i, sharp_weight=True, backward=True):
     sig = temporal_noise_sigma(frames, ref_i)
     s_ref = sharpness(cv2.GaussianBlur(ry, (0, 0), 1.0))
     # pre-blur for flow: more when the frame is noisy (noise breaks patch matching)
+    # full-res flow with a light blur unless the frames are very noisy (then
+    # half-res + stronger blur: noise breaks full-res patch matching)
     clean = sig < CLEAN_SIGMA
-    pre = 0.0 if clean else float(np.clip(0.7 + (sig - 0.004) / 0.01, 0.7, 2.0))
+    pre = 0.7 if clean else float(np.clip(0.7 + (sig - 0.004) / 0.01, 0.7, 2.0))
     finest = 0 if clean else 1
     out = []
     for i, f in enumerate(frames):

@@ -2,7 +2,8 @@
 // node tools/node_eval.mjs [set=nz] [frame=20] [radius=4] [clips,comma]
 import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
-import { enhance, FLOW_OPTS } from "../web/sharp.js";
+import { enhance, FLOW_OPTS, ROBUST } from "../web/sharp.js";
+if (process.env.ROBUST) Object.assign(ROBUST, JSON.parse(process.env.ROBUST));
 if (process.env.FLOW) Object.assign(FLOW_OPTS, JSON.parse(process.env.FLOW));
 
 const [set = "nz", tArg = "20", rArg = "4", clipArg] = process.argv.slice(2);
