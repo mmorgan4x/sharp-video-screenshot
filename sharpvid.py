@@ -474,8 +474,9 @@ def enhance(frames, ref_i, scale=1, sharpen=None, sigma_k=0.55, method="mean", d
             out = spatial_denoise(out, denoise, "bilateral" if denoise_method == "adaptive" else denoise_method)
         sharpen = 0.0 if sharpen is None else sharpen
     else:
-        base = spatial_denoise(merge_wiener(stack, sigma=sig), denoise, denoise_method)
-        out = merge_sr(stack, frames[ref_i], scale, sigma=sig, base=base) if method == "wiener" else merge_2x(stack, frames[ref_i], scale, sigma_k)
+        m1 = merge_wiener(stack, sigma=sig, sigmap=sigmap) if method == "wiener" else merge_1x(stack)
+        base = adaptive_bilateral(m1, sigmap) if (denoise_method == "adaptive" and sigmap is not None and denoise > 0) else spatial_denoise(m1, denoise, "bilateral" if denoise_method == "adaptive" else denoise_method)
+        out = merge_2x(stack, frames[ref_i], scale, sigma_k) if method == "splat" else merge_sr(stack, frames[ref_i], scale, sigma=sig, base=base)
         sharpen = 0.0 if sharpen is None else sharpen
     return unsharp(out, sharpen, 1.0 * scale), stack
 
