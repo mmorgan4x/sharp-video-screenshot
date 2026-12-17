@@ -59,10 +59,10 @@ def to_u8(img: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------- alignment
 
 _DIS = {}
-ROBUST_FLOOR = 0.012  # min noise level for the colour-mismatch test (codec artefacts)
+ROBUST_FLOOR = 0.010  # min noise level for the colour-mismatch test (codec artefacts)
 CLEAN_SIGMA = 0.012   # below this noise level: full-res flow with a light (CLEAN_PRE) blur
 CLEAN_PRE = 0.7
-SHARP_Q = 2.0         # neighbour weight *= (its sharpness / reference sharpness)^SHARP_Q
+SHARP_Q = 20.0        # neighbour weight *= (its sharpness / reference sharpness)^SHARP_Q
 INTERP = cv2.INTER_LANCZOS4   # sharpest resampling for warping images
 
 
@@ -191,7 +191,7 @@ def noise_map(stack, ref_i_img, bins=10):
 
 
 def robustness(ref: np.ndarray, al: np.ndarray, fbe: np.ndarray, sigma: float,
-               k: float = 4.0) -> np.ndarray:
+               k: float = 3.0) -> np.ndarray:
     """Per-pixel weight in [0,1] for an aligned neighbour.
 
     Compares low-passed colour so compression noise does not count as mismatch;
@@ -391,6 +391,94 @@ def merge_fba(stack, T=32, p=11.0, mask_pow=0.3, smooth=1.0):
     return O[S:S + h, S:S + w].astype(np.float32)
 
 
+class _D2Cache(dict):
+    def __missing__(self, T):
+        fx = np.fft.fftfreq(T)
+        d = (2 - 2 * np.cos(2 * np.pi * fx))
+        self[T] = (d[None, :] + d[:, None]) / 8 + 0.02     # |grad|^2 response (+ small floor), max ~1
+        return self[T]
+
+
+_D2 = _D2Cache()
+
+
+def _line_kernel_fft(vx, vy, T):
+    """FFT (T x T) of a normalised line blur of vector (vx, vy), centred."""
+    k = np.zeros((T, T), np.float32)
+    L = max(1, int(np.ceil(np.hypot(vx, vy) * 2)) + 1)
+    for t in np.linspace(-0.5, 0.5, L):
+        x, y = t * vx, t * vy
+        x0, y0 = int(np.floor(x)), int(np.floor(y)); fx, fy = x - x0, y - y0
+        for dx, dy, wt in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)), (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
+            k[(y0 + dy) % T, (x0 + dx) % T] += wt
+    return np.fft.fft2(k / k.sum())
+
+
+def deblur_motion(img, vel, frac=1.0, lam=0.3, T=64, min_len=2.0, max_spread=0.2, max_aniso=None, prior="grad"):
+    """Remove motion blur that is the same in every frame (moving subject, pan).
+
+    vel: per-pixel velocity in px/frame (from optical flow). The exposure smears
+    each point along frac*vel (frac = shutter time / frame time, unknown: 0.5 is
+    a "180-degree" shutter). Per overlapping tile, take the median velocity, build
+    the line kernel and apply Wiener deconvolution X = conj(K) Y / (|K|^2 + lam).
+    Classical and non-blind given the kernel; it cannot restore frequencies the
+    blur zeroed out, and lam trades sharpness against ringing and noise."""
+    h, w, C = img.shape
+    S = T // 2
+    pad = ((S, S + (-h) % S), (S, S + (-w) % S), (0, 0))
+    P = np.pad(img, pad, mode="reflect")
+    V = np.pad(vel, pad[:2] + ((0, 0),), mode="edge")
+    tl = _tiles(P, T, S); tv = _tiles(V, T, S)
+    ny, nx = tl.shape[:2]
+    win1 = 0.5 - 0.5 * np.cos(2 * np.pi * (np.arange(T) + 0.5) / T)
+    win = (win1[:, None] * win1[None, :])[..., None]
+    O = np.zeros_like(P)
+    for ty in range(ny):
+        for tx in range(nx):
+            vv = tv[ty, tx].reshape(-1, 2)
+            vm = np.median(vv, axis=0)
+            spread = np.median(np.linalg.norm(vv - vm, axis=1))
+            v = vm * frac
+            Y = np.fft.fft2(tl[ty, tx], axes=(0, 1))
+            # only where the motion is large and coherent within the tile: small or
+            # chaotic motion (faces, water, crowds) gives a wrong kernel -> ringing
+            skip = np.hypot(*v) < min_len or spread > max_spread * np.hypot(*vm) + 0.5
+            if not skip and max_aniso is not None:
+                # is the tile actually blurred along the motion? blur suppresses
+                # gradients along v relative to across v (sharp moving content,
+                # e.g. a fast shutter, has no such deficit and is left alone)
+                yt = tl[ty, tx].mean(axis=2)
+                gx = np.diff(yt, axis=1)[:-1]; gy = np.diff(yt, axis=0)[:, :-1]
+                u = vm / (np.hypot(*vm) + 1e-9)
+                along = np.mean((gx * u[0] + gy * u[1]) ** 2); across = np.mean((-gx * u[1] + gy * u[0]) ** 2)
+                skip = along / (across + 1e-12) > max_aniso
+            if skip:
+                X = Y
+            else:
+                K = _line_kernel_fft(v[0], v[1], T)[..., None]
+                if prior == "grad":
+                    # gradient (Laplacian-type) prior: regularise high frequencies,
+                    # where the blur's nulls are, instead of all frequencies alike
+                    X = np.conj(K) * Y / (np.abs(K) ** 2 + lam * _D2[T][..., None])
+                else:
+                    X = np.conj(K) * Y / (np.abs(K) ** 2 + lam)
+            O[ty * S:ty * S + T, tx * S:tx * S + T] += np.real(np.fft.ifft2(X, axes=(0, 1))) * win
+    return np.clip(O[S:S + h, S:S + w], 0, 1).astype(np.float32)
+
+
+def velocity(frames, ref_i):
+    """Per-pixel velocity (px/frame) at the reference: half the flow between the
+    previous and next frames (central difference), full-res DIS."""
+    ry = luma(frames[ref_i])
+    b = lambda a: cv2.GaussianBlur(a, (0, 0), 0.7)
+    vs = []
+    if ref_i + 1 < len(frames):
+        vs.append(flow(b(ry), b(luma(frames[ref_i + 1])), 0))
+    if ref_i - 1 >= 0:
+        vs.append(-flow(b(ry), b(luma(frames[ref_i - 1])), 0))
+    return np.mean(vs, axis=0)
+
+
 def sharpest_index(frames, center, radius=2):
     """Index of the sharpest frame within center +- radius (Laplacian energy on
     a lightly blurred luma, so noise does not count as sharpness)."""
@@ -559,6 +647,10 @@ def main(argv=None):
     ap.add_argument("--denoise", type=float, default=20.0, help="final bilateral colour sigma in 1/255 (0 = off)")
     ap.add_argument("-o", "--out", default="sharp.png")
     ap.add_argument("--raw", help="also save the plain paused frame here")
+    ap.add_argument("--deblur", type=float, nargs="?", const=1.0, default=0.0, metavar="FRAC",
+                    help="reduce motion blur from movement (pan, moving subject) by deconvolving along the measured motion; "
+                         "FRAC = shutter time / frame time (default 1.0 when given; night video is usually ~1). Off by default: "
+                         "on sharp footage it only adds ringing")
     ap.add_argument("--no-lucky", action="store_true", help="keep the paused frame as reference instead of the sharpest frame within +-2")
     a = ap.parse_args(argv)
     if a.frame is None:
@@ -572,7 +664,11 @@ def main(argv=None):
         ri = sharpest_index(frames, ri, 2)
         if ri != paused_i:
             print(f"using the sharpest nearby frame: {ri - paused_i:+d}")
-    out, _ = enhance(frames, ri, a.scale, a.sharpen, denoise=a.denoise)
+    out, stack = enhance(frames, ri, a.scale, a.sharpen, denoise=a.denoise)
+    if a.deblur > 0 and a.scale == 1:
+        near = {s["i"] - ri: s["f_rn"] for s in stack if abs(s["i"] - ri) == 1}
+        vel = np.mean([near[d] * d for d in near], axis=0) if near else velocity(frames, ri)
+        out = deblur_motion(out, vel, a.deblur)
     cv2.imwrite(a.out, to_u8(out))
     if a.raw:
         cv2.imwrite(a.raw, to_u8(frames[paused_i]))
