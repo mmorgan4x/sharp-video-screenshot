@@ -88,21 +88,30 @@ function bil(src, w, h, x, y) {
   return (src[i] * (1 - fx) + src[i + 1] * fx) * (1 - fy) + (src[i + w] * (1 - fx) + src[i + w + 1] * fx) * fy;
 }
 
-// Catmull-Rom bicubic sample (sharper than bilinear; matters for clean frames)
-function cubicW(t) {
-  const t2 = t * t, t3 = t2 * t;
-  return [(-t3 + 2 * t2 - t) / 2, (3 * t3 - 5 * t2 + 2) / 2, (-3 * t3 + 4 * t2 + t) / 2, (t3 - t2) / 2];
-}
+// Catmull-Rom bicubic sample (sharper than bilinear; matters for clean frames).
+// No allocations: weights are computed inline.
 function bic(src, w, h, x, y) {
   x = x < 0 ? 0 : x > w - 1 ? w - 1 : x;
   y = y < 0 ? 0 : y > h - 1 ? h - 1 : y;
-  const xi = Math.floor(x), yi = Math.floor(y), wx = cubicW(x - xi), wy = cubicW(y - yi);
+  const xi = Math.floor(x), yi = Math.floor(y), tx = x - xi, ty = y - yi;
+  const tx2 = tx * tx, tx3 = tx2 * tx, ty2 = ty * ty, ty3 = ty2 * ty;
+  const wx0 = (-tx3 + 2 * tx2 - tx) / 2, wx1 = (3 * tx3 - 5 * tx2 + 2) / 2, wx2 = (-3 * tx3 + 4 * tx2 + tx) / 2, wx3 = (tx3 - tx2) / 2;
+  const wy0 = (-ty3 + 2 * ty2 - ty) / 2, wy1 = (3 * ty3 - 5 * ty2 + 2) / 2, wy2 = (-3 * ty3 + 4 * ty2 + ty) / 2, wy3 = (ty3 - ty2) / 2;
+  if (xi >= 1 && xi < w - 2 && yi >= 1 && yi < h - 2) {
+    let o = (yi - 1) * w + xi - 1, s = 0;
+    s += wy0 * (wx0 * src[o] + wx1 * src[o + 1] + wx2 * src[o + 2] + wx3 * src[o + 3]); o += w;
+    s += wy1 * (wx0 * src[o] + wx1 * src[o + 1] + wx2 * src[o + 2] + wx3 * src[o + 3]); o += w;
+    s += wy2 * (wx0 * src[o] + wx1 * src[o + 1] + wx2 * src[o + 2] + wx3 * src[o + 3]); o += w;
+    s += wy3 * (wx0 * src[o] + wx1 * src[o + 1] + wx2 * src[o + 2] + wx3 * src[o + 3]);
+    return s;
+  }
+  const WX = [wx0, wx1, wx2, wx3], WY = [wy0, wy1, wy2, wy3];
   let s = 0;
   for (let j = 0; j < 4; j++) {
     const yy = Math.min(h - 1, Math.max(0, yi - 1 + j)) * w;
     let r = 0;
-    for (let i = 0; i < 4; i++) r += wx[i] * src[yy + Math.min(w - 1, Math.max(0, xi - 1 + i))];
-    s += wy[j] * r;
+    for (let i = 0; i < 4; i++) r += WX[i] * src[yy + Math.min(w - 1, Math.max(0, xi - 1 + i))];
+    s += WY[j] * r;
   }
   return s;
 }
@@ -512,23 +521,39 @@ export const FINISH = { k: 8, lo: 8, hi: 40 };
 export function bilateralAdaptive(img, sig, y0 = 0, y1 = img.h, ss = 3, r = 4) {
   const { w, h, c } = img, [R, G, B] = c, n = (y1 - y0) * w;
   const out = [new Float32Array(n), new Float32Array(n), new Float32Array(n)];
-  const sw = [];
-  for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) if (i * i + j * j <= r * r) sw.push([i, j, Math.exp(-(i * i + j * j) / (2 * ss * ss))]);
+  const DX = [], DY = [], WS = [];
+  for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) if (i * i + j * j <= r * r) { DX.push(i); DY.push(j); WS.push(Math.exp(-(i * i + j * j) / (2 * ss * ss))); }
+  const nt = DX.length, ws = Float32Array.from(WS), off = Int32Array.from(DX.map((dx, k) => DY[k] * w + dx));
   const LUTN = 2048, TMAX = 4, lut = new Float32Array(LUTN + 1);          // exp(-t^2/2), t = d / sc
   for (let i = 0; i <= LUTN; i++) { const t = (i / LUTN) * TMAX; lut[i] = Math.exp(-t * t / 2); }
-  for (let y = y0; y < y1; y++) for (let x = 0; x < w; x++) {
-    const p = y * w + x, r0 = R[p], g0 = G[p], b0 = B[p];
-    const sc = Math.min(FINISH.hi, Math.max(FINISH.lo, FINISH.k * sig[p] * 255)) / 255, lk = LUTN / (TMAX * sc);
-    let sr = 0, sg = 0, sb = 0, sn = 0;
-    for (const [i, j, ws] of sw) {
-      const yy = Math.min(h - 1, Math.max(0, y + j)), xx = Math.min(w - 1, Math.max(0, x + i)), q = yy * w + xx;
-      const d = Math.abs(R[q] - r0) + Math.abs(G[q] - g0) + Math.abs(B[q] - b0), li = (d * lk) | 0;
-      if (li >= LUTN) continue;
-      const wt = ws * lut[li];
-      sr += wt * R[q]; sg += wt * G[q]; sb += wt * B[q]; sn += wt;
+  const lo = FINISH.lo / 255, hi = FINISH.hi / 255, k = FINISH.k;
+  for (let y = y0; y < y1; y++) {
+    const inY = y >= r && y < h - r;
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x, r0 = R[p], g0 = G[p], b0 = B[p];
+      let sc = k * sig[p]; sc = sc < lo ? lo : sc > hi ? hi : sc;
+      const lk = LUTN / (TMAX * sc);
+      let sr = 0, sg = 0, sb = 0, sn = 0;
+      if (inY && x >= r && x < w - r) {
+        for (let t = 0; t < nt; t++) {
+          const q = p + off[t], rq = R[q], gq = G[q], bq = B[q];
+          const d = (rq > r0 ? rq - r0 : r0 - rq) + (gq > g0 ? gq - g0 : g0 - gq) + (bq > b0 ? bq - b0 : b0 - bq), li = (d * lk) | 0;
+          if (li >= LUTN) continue;
+          const wt = ws[t] * lut[li];
+          sr += wt * rq; sg += wt * gq; sb += wt * bq; sn += wt;
+        }
+      } else {
+        for (let t = 0; t < nt; t++) {
+          const yy = Math.min(h - 1, Math.max(0, y + DY[t])), xx = Math.min(w - 1, Math.max(0, x + DX[t])), q = yy * w + xx;
+          const d = Math.abs(R[q] - r0) + Math.abs(G[q] - g0) + Math.abs(B[q] - b0), li = (d * lk) | 0;
+          if (li >= LUTN) continue;
+          const wt = ws[t] * lut[li];
+          sr += wt * R[q]; sg += wt * G[q]; sb += wt * B[q]; sn += wt;
+        }
+      }
+      const o = (y - y0) * w + x;
+      out[0][o] = sr / sn; out[1][o] = sg / sn; out[2][o] = sb / sn;
     }
-    const o = (y - y0) * w + x;
-    out[0][o] = sr / sn; out[1][o] = sg / sn; out[2][o] = sb / sn;
   }
   return out;
 }
