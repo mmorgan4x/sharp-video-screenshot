@@ -59,7 +59,7 @@ def to_u8(img: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------- alignment
 
 _DIS = {}
-ROBUST_FLOOR = 0.008  # min noise level for the colour-mismatch test (codec artefacts)
+ROBUST_FLOOR = 0.012  # min noise level for the colour-mismatch test (codec artefacts)
 CLEAN_SIGMA = 0.012   # below this noise level use full-res flow, no pre-blur
 INTERP = cv2.INTER_LANCZOS4   # sharpest resampling for warping images
 
@@ -189,7 +189,7 @@ def noise_map(stack, ref_i_img, bins=10):
 
 
 def robustness(ref: np.ndarray, al: np.ndarray, fbe: np.ndarray, sigma: float,
-               k: float = 3.0) -> np.ndarray:
+               k: float = 4.0) -> np.ndarray:
     """Per-pixel weight in [0,1] for an aligned neighbour.
 
     Compares low-passed colour so compression noise does not count as mismatch;

@@ -14,7 +14,11 @@ import sharpvid as sv, eval as ev
 
 CLIPS = (sys.argv[1].split(",") if len(sys.argv) > 1 and sys.argv[1] else
          ["data/real/Flickr-3097566670.mov", "data/real/Flickr-15871084283.mov", "data/real/fz150.mp4",
-          "data/real/Flickr-2737951540.mov", "data/real/denver.mov", "data/real/Flickr-4922090070.mov"])
+          "data/real/Flickr-2737951540.mov", "data/real/denver.mov", "data/real/Flickr-4922090070.mov",
+          # added: dim indoor / early phone originals
+          "data/real/Flickr-4986104084.mov", "data/real/Flickr-7609188524.mov", "data/real/Flickr-8622361249.mov",
+          "data/real/Flickr-4890352557.mov", "data/real/Flickr-6236509891.mov", "data/real/Flickr-4761821418.mov",
+          "data/real/Flickr-5268734883.mov"])
 METHODS = os.environ.get("METHODS", "")
 
 

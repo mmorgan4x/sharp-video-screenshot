@@ -288,9 +288,9 @@ export function noiseMap(Yref, nbs, w, h, bins = 10) {
   return map;
 }
 
-const ROBUST_FLOOR = 0.008, CLEAN_SIGMA = 0;   // full-res flow when sigma below this: off (+0.03 dB for 40% more time)
+const ROBUST_FLOOR = 0.012, CLEAN_SIGMA = 0;   // full-res flow when sigma below this: off (+0.03 dB for 40% more time)
 
-function robustness(ref, al, w, h, sigma, fw, k = 3) {
+function robustness(ref, al, w, h, sigma, fw, k = 4) {
   // compared at half resolution: the test is on low-passed colour anyway (4x cheaper)
   const s = k * Math.max(sigma, ROBUST_FLOOR), W = w >> 1, H = h >> 1, d2h = new Float32Array(W * H);
   for (let ch = 0; ch < 3; ch++) {
